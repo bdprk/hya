@@ -67,7 +67,8 @@ skips relative paths and one-segment paths such as `/health`.
 After a tool runs, `hya exec --time-budget <SECS>` can ask the model for one
 completion check before exit when enough time remains. It asks the model
 to reuse checks that still cover the final state and investigate only missing
-or stale evidence. Without a budget, hya skips this broader review.
+or stale evidence. Its cleanup reminder covers unintended changes the agent
+made in the workspace. Without a budget, hya skips this broader review.
 
 The built-in `bash` tool kills a command's process group when its effective timeout expires
 and returns the output captured so far. In a budgeted run, an omitted `timeout` is limited

@@ -52,7 +52,7 @@ pub const COMPLETION_CHECK: &str = concat!(
     "Check only what is missing, uncertain, or changed since verification. Compare exact requirements ",
     "literally. For variable inputs, test a case beyond the example. Use evidence independent of your ",
     "implementation and its assumptions. Fix confirmed gaps and recheck affected results.\n",
-    "Remove your temporary files and unintended edits. Leave unrelated work alone. ",
+    "Clean up your unintended workspace changes. Leave unrelated work alone. ",
     "Never repeat or reverse an external action. ",
     "Report any remaining uncertainty within the requested format.",
 );
