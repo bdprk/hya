@@ -26,7 +26,7 @@ use tokio_util::task::TaskTracker;
 use super::super::permissions::{LiveParentRoots, ToolPermission};
 use super::super::roots::SessionWorkspace;
 use super::super::tool_completion::{StagedEventsGuard, ToolHookContext, lock};
-use super::super::tool_error::{tool_error_message_value, tool_error_value};
+use super::super::tool_error::{misplaced_argument, tool_error_message_value, tool_error_value};
 use super::super::{AgentSpec, SessionEngine};
 use super::messages::hidden_behind;
 use crate::core_kernel::CoreError;
@@ -1857,6 +1857,12 @@ impl TurnToolGate<'_> {
         }
         if let Ok(o) = &mut result {
             r.artifact.remove_unowned_path(o);
+        } else if let Err(ToolError::Input(message)) = &mut result
+            && !replaced
+            && let Some(tool) = ctx.offered.iter().find(|t| t.name.as_str() == r.call.name)
+            && let Some(hint) = misplaced_argument(&r.call.input, &tool.input_schema)
+        {
+            message.push_str(&hint);
         }
         r.stamps
             .extend(stamps.into_iter().map(|f| (f.path.clone(), f)));

@@ -28,6 +28,12 @@ Both `edit` and `status` take an ID and at least one of `content` or `status`.
 `remove` takes only the ID alongside `op`. Operations apply in order as a single
 update. An invalid entry rejects the batch. Read the list with `{"ops":[]}`.
 
+When a tool rejects its input, hya points out a required top-level field
+supplied only inside an item of a declared array. For example, if the tool
+requires `path` and `edits`, supply `path` alongside `edits` at the top level.
+The hint names the fields and omits their values. The call stays rejected
+and hya does not automatically move arguments or retry it.
+
 The `read` tool pages UTF-8 regular files under `local://` and `artifact://` using
 `offset` and `limit`. URI query projections such as `?head=10` require a source file
 of at most 16 MiB (16,777,216 bytes). The same source-file limit applies to both
