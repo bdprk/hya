@@ -101,10 +101,9 @@ pub fn projection_to_messages(
                 let current_usage = usage_in_current_context(r, marker);
                 let usage = r.usage.as_ref().filter(|_| current_usage);
                 let mut parts = map_parts(sp);
-                if let Some(start) = last_step_start
-                    && let Some((earlier, step)) = parts.split_at_mut_checked(start)
-                {
-                    guide_image_comparison(earlier, step);
+                let start = last_step_start.unwrap_or(parts.len());
+                if let Some((earlier, step)) = parts.split_at_mut_checked(start) {
+                    prepare_read_images(earlier, step);
                 }
                 Message::Assistant {
                     id: r.id,
@@ -149,7 +148,7 @@ pub fn projection_to_messages(
     out
 }
 
-fn guide_image_comparison(earlier: &[P], step: &mut [P]) {
+fn prepare_read_images(earlier: &mut [P], step: &mut [P]) {
     fn image(part: &P) -> Option<&str> {
         let P::Tool {
             name,
@@ -162,10 +161,10 @@ fn guide_image_comparison(earlier: &[P], step: &mut [P]) {
         if name.as_str() != "read" {
             return None;
         }
-        output
-            .pointer("/attachments/0/url")?
-            .as_str()?
-            .strip_prefix("data:image/")
+        let [file] = output.get("attachments")?.as_array()?.as_slice() else {
+            return None;
+        };
+        file.get("url")?.as_str()?.strip_prefix("data:image/")
     }
 
     // A second look is ordinary. Alternating reads lose the other image every step.
@@ -186,6 +185,24 @@ fn guide_image_comparison(earlier: &[P], step: &mut [P]) {
         {
             text.push_str("\n\n[These image bytes have been returned several times. To compare images, read small ones together in one step or measure them with code. Record key details before the next step.]");
             break;
+        }
+    }
+
+    // The provider only shows this step's images. Keep old bytes in the projection,
+    // outside request hashing and the provider RPC.
+    for part in earlier {
+        if image(part).is_some()
+            && let P::Tool {
+                state: TS::Completed { output, .. },
+                ..
+            } = part
+            && let Some(result) = output.as_object_mut()
+            && let Some(Value::String(text)) = result.get_mut("output")
+        {
+            text.push_str(
+                "\n\n[Earlier image omitted. Use your observations or inspect the file with code.]",
+            );
+            result.remove("attachments");
         }
     }
 }
@@ -576,6 +593,10 @@ mod tests {
                 usize::from(step == 4)
             );
             assert!(wire.contains(&url));
+            assert_eq!(wire.matches("data:image/").count(), 1);
+            assert_eq!(wire.matches("Image file.").count(), step + 1);
+            let stored = serde_json::to_string(&proj.session.messages).unwrap();
+            assert_eq!(stored.matches("data:image/").count(), step + 1);
         }
     }
 
