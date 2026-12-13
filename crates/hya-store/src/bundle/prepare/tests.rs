@@ -284,6 +284,18 @@ resources:
         .find(|res| res.stable_id == "bundle:acme/native-tools/library/runtime")
         .expect("packaged library resource");
     assert_eq!(lib.source_path, "native/libacme_native_tools.so");
+    let stripped = prepared.clone().without_native_library_payload();
+    assert!(stripped.bytes().is_empty());
+    assert_eq!(stripped.digest(), prepared.digest());
+    assert!(
+        stripped.bundles()[0]
+            .extensions()
+            .iter()
+            .find(|r| r.source_path == lib.source_path)
+            .expect("library descriptor")
+            .binary_base64
+            .is_none()
+    );
     assert_eq!(
         lib.source_bytes().expect("decode binary"),
         vec![0x7f, b'E', b'L', b'F', 0, 1]
