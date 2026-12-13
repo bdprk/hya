@@ -98,6 +98,7 @@ impl SessionEngine {
             Some(e),
         )
         .await
+        .map(drop)
     }
 
     pub fn cancel_turn_with_id(&self, s: SessionId, c: FinishCause, turn_id: &str) -> bool {
@@ -291,7 +292,9 @@ impl SessionEngine {
         f: FinishReason,
         c: Option<FinishCause>,
     ) -> Result<(), CoreError> {
-        self.end_turn_message(claim, s, m, f, c, None, None).await
+        self.end_turn_message(claim, s, m, f, c, None, None)
+            .await
+            .map(drop)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -304,12 +307,48 @@ impl SessionEngine {
         cause: Option<FinishCause>,
         tokens: Option<TokenUsage>,
         error: Option<&CoreError>,
-    ) -> Result<(), CoreError> {
-        let guard = self.turn_gate.message_guard(s).await;
-        let ap = lock(&self.turn_gate.state)
+    ) -> Result<FinishReason, CoreError> {
+        // A cancelled turn with a driver still needs a cancelled finish. Workspace::run
+        // checks the token before dispatch. Leave the message lock free during the call.
+        let workspace = lock(&self.turn_gate.state)
             .active
             .get(&s)
-            .is_some_and(|t| t.message == Some(m) && t.answers_prompt);
+            .filter(|t| t.message == Some(m))
+            .and_then(|t| Some((t.binding.clone()?, t.cancel.clone())));
+        let mut interrupted = false;
+        let after = if let Some((binding, cancel)) = workspace {
+            match super::workspace::checkpoint(&binding, s, m, "after", &cancel).await {
+                Ok(event) => event,
+                Err(CoreError::Cancelled) => {
+                    interrupted = true;
+                    None
+                }
+                Err(e) => {
+                    // The turn must still finish. An unmatched start blocks restoration.
+                    tracing::warn!(session = %s, "workspace checkpoint failed: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let guard = self.turn_gate.message_guard(s).await;
+        // The driver may have waited while a cancel or drain was accepted.
+        let (ap, cancelled) = {
+            let state = lock(&self.turn_gate.state);
+            let turn = state.active.get(&s).filter(|t| t.message == Some(m));
+            (
+                turn.is_some_and(|t| t.answers_prompt),
+                turn.filter(|_| interrupted)
+                    .map(|t| t.cause.unwrap_or(FinishCause::UserCancel)),
+            )
+        };
+        let (finish, cause) = match cancelled {
+            Some(c) if error.is_none() && finish != FinishReason::Cancelled => {
+                (FinishReason::Cancelled, Some(c))
+            }
+            _ => (finish, cause),
+        };
         let proj = self.store.read_projection_core(s).await?;
         let err_ev = error.map(|e| Event::Error {
             session: Some(s),
@@ -324,10 +363,10 @@ impl SessionEngine {
                 drop(guard);
                 self.publish_envelopes(envs);
             }
-            return Ok(());
+            return Ok(finish);
         };
-        if entry.finish.is_some() {
-            return Ok(());
+        if let Some(recorded) = entry.finish {
+            return Ok(recorded);
         }
         let mut recorded = match err_ev {
             Some(ev) => self
@@ -371,6 +410,7 @@ impl SessionEngine {
                 _ => None,
             })
             .collect();
+        evs.extend(after);
         evs.push(Event::MessageFinished {
             session: s,
             message: m,
@@ -385,7 +425,7 @@ impl SessionEngine {
             Ok(envs) => {
                 recorded.extend(envs);
                 self.publish_envelopes(recorded);
-                Ok(())
+                Ok(finish)
             }
             Err(e) => {
                 self.publish_envelopes(recorded);

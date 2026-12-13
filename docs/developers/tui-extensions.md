@@ -4,6 +4,12 @@ With **`@hya/tui-sdk`** (`api_version: 2`), any [`.hyabundle`](bundles.md) can a
 
 Untrusted TUI extensions run inside a **QuickJS WebAssembly VM** with a 64 MiB memory limit, a 2-second per-call deadline, and no direct access to the network, shell, or environment variables. Local first-party bundles and local extensions you mark with `/extensions trust <bundle-id>` use JavaScriptCore's JIT under the same permission model. Every remote extension uses the VM, including entries the remote backend marks as first-party. When OS confinement is active, the extension host can read the SDK and the connected backend's extension cache in addition to system runtime files.
 
+Use `/extensions sandbox required` to refuse extensions if OS isolation is unavailable.
+The default `/extensions sandbox best-effort` warns and continues in that case.
+`/extensions sandbox disabled` skips OS isolation. On Linux and macOS the TUI
+tries the local `hya __confine` launcher first, then a Bun launcher if needed.
+Both use Landlock and seccomp on Linux and the system sandbox on macOS.
+
 ## Minimal Working Extension
 
 Add a `tui:` section (`api_version: 2`) to `bundle.yaml` and list your TypeScript entrypoint under `assets:`:

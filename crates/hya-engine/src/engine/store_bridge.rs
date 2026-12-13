@@ -367,6 +367,7 @@ mod tests {
                             size: 1,
                         },
                         observed: false,
+                        pinned: false,
                     }],
                 },
                 Event::FilesObserved {

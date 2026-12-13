@@ -137,7 +137,7 @@ pub(crate) fn session_info(proj: &Projection, started_ms: i64, updated_ms: i64) 
             .map(|m| message_text(&m.parts))
             .unwrap_or_default(),
         hidden_messages: u32::try_from(r.hidden.len()).unwrap_or(u32::MAX),
-        files: r.files.iter().map(reverted_file).collect(),
+        files: r.files.iter().map(|f| reverted_file(f, false)).collect(),
     });
     pb::SessionInfo {
         id: opt_str(s.id.as_ref()),
@@ -206,9 +206,13 @@ pub(crate) fn message_text(parts: &[PartProjection]) -> String {
         })
         .collect()
 }
-pub(crate) fn reverted_file(f: &FileRestore) -> pb::RevertedFile {
+pub(crate) fn reverted_file(f: &FileRestore, redo: bool) -> pb::RevertedFile {
     let (action, reason) = match (&f.error, &f.restored) {
         (Some(e), _) => ("failed", e.clone()),
+        // A successful redo with no local blob was completed by the workspace driver.
+        (None, FileState::Omitted { .. }) if redo && f.saved.restorable() => {
+            ("restored", String::new())
+        }
         (None, FileState::Omitted { reason, .. }) => ("skipped", reason.clone()),
         (None, r) if *r == f.saved => ("unchanged", String::new()),
         (None, FileState::Absent) => ("deleted", String::new()),
@@ -574,12 +578,12 @@ pub(crate) fn stream_event(env: &Envelope) -> Option<pb::StreamEvent> {
         Event::SessionReverted { message, files, .. } => P::SessionReverted(pb::SessionReverted {
             message_id: message.to_string(),
             undone: false,
-            files: files.iter().map(reverted_file).collect(),
+            files: files.iter().map(|f| reverted_file(f, false)).collect(),
         }),
         Event::SessionUnreverted { files, .. } => P::SessionReverted(pb::SessionReverted {
             message_id: String::new(),
             undone: true,
-            files: files.iter().map(reverted_file).collect(),
+            files: files.iter().map(|f| reverted_file(f, true)).collect(),
         }),
         Event::PartDeleted { message, part, .. } => P::PartDeleted(pb::PartDeleted {
             message: message.to_string(),
@@ -1663,6 +1667,37 @@ fn interaction_frame(ev: PendingEvent) -> pb::StreamFrame {
 mod tests {
     use super::*;
     use hya_native_v3_wire::domain::EventSeq;
+
+    #[test]
+    fn redo_reports_a_file_restored_by_the_workspace_driver() -> anyhow::Result<()> {
+        let file = FileRestore {
+            path: "/large.txt".into(),
+            restored: FileState::Omitted {
+                size: 2_097_153,
+                reason: "too_large".into(),
+            },
+            saved: FileState::Stored {
+                hash: "small".into(),
+                size: 5,
+            },
+            observed: false,
+            pinned: false,
+            error: None,
+        };
+        let frame = stream_event(&Envelope {
+            seq: EventSeq(1),
+            ts_millis: 1,
+            event: Event::SessionUnreverted {
+                session: SessionId::new(),
+                files: vec![file],
+            },
+        });
+        let Some(P::SessionReverted(result)) = frame.and_then(|frame| frame.payload) else {
+            anyhow::bail!("missing redo event");
+        };
+        assert_eq!(result.files[0].action, "restored");
+        Ok(())
+    }
 
     #[test]
     fn compaction_progress_sse_is_live_only() -> anyhow::Result<()> {

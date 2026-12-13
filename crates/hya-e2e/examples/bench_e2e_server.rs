@@ -220,6 +220,63 @@ fn round3(v: f64) -> f64 {
     (v * 1_000.0).round() / 1_000.0
 }
 
+#[cfg(target_os = "macos")]
+fn read_pid_rss_mib(pid: u32) -> (f64, f64) {
+    let mut task = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+    let len = size_of::<libc::proc_taskinfo>() as i32;
+    // SAFETY: read only a complete taskinfo result for the monitored child.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDTASKINFO,
+            0,
+            task.as_mut_ptr().cast(),
+            len,
+        )
+    };
+    if n != len {
+        return (0.0, 0.0);
+    }
+    // Darwin exposes current resident bytes. Keep the maximum across the 50 ms samples.
+    let rss = unsafe { task.assume_init() }.pti_resident_size as f64 / 1048576.0;
+    (rss, rss)
+}
+
+#[cfg(target_os = "macos")]
+fn open_fds(pid: u32) -> Option<usize> {
+    // The size-only query reports allocated slots, including unused ones.
+    // Count returned entries instead, retrying if the buffer filled.
+    let mut fds = Vec::<libc::proc_fdinfo>::with_capacity(256);
+    loop {
+        let size = i32::try_from(fds.capacity() * size_of::<libc::proc_fdinfo>()).ok()?;
+        // SAFETY: the output buffer has `size` writable bytes. We only inspect the byte count.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid as i32,
+                libc::PROC_PIDLISTFDS,
+                0,
+                fds.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if n <= 0 {
+            return None;
+        }
+        if n < size {
+            return Some(n as usize / size_of::<libc::proc_fdinfo>());
+        }
+        fds.try_reserve_exact(fds.capacity() * 2).ok()?;
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_fds(pid: u32) -> Option<usize> {
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .ok()
+        .map(Iterator::count)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn read_pid_rss_mib(pid: u32) -> (f64, f64) {
     let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
         return (0.0, 0.0);
@@ -1151,6 +1208,7 @@ async fn main() -> BoxResult<()> {
         let mut max_gap = Duration::ZERO;
         let mut peak_wal = 0;
         let mut peak_open_fds = None;
+        let mut sampled_rss = 0.0_f64;
         loop {
             let end = tokio::select! {
                 biased;
@@ -1187,13 +1245,15 @@ async fn main() -> BoxResult<()> {
                 seq = next;
             }
             peak_wal = peak_wal.max(wal_bytes(&peak_wal_path));
-            if let Ok(fds) = std::fs::read_dir(format!("/proc/{backend_pid}/fd")) {
-                peak_open_fds = peak_open_fds.max(Some(fds.count()));
+            peak_open_fds = peak_open_fds.max(open_fds(backend_pid));
+            if cfg!(target_os = "macos") {
+                sampled_rss = sampled_rss.max(read_pid_rss_mib(backend_pid).0);
             }
             if end.is_some() {
                 return Ok::<_, Box<dyn Error + Send + Sync>>((
                     peak_wal,
                     peak_open_fds,
+                    sampled_rss,
                     max_gap,
                     tools,
                 ));
@@ -1263,7 +1323,7 @@ async fn main() -> BoxResult<()> {
     fg_sse_task.await??;
     gl_sse_task.await??;
     let drain_ms = finished_at.elapsed().as_secs_f64() * 1_000.0;
-    let (peak_wal, peak_open_fds, max_commit_progress_gap, tools) = res_task.await??;
+    let (peak_wal, peak_open_fds, sampled_rss, max_commit_progress_gap, tools) = res_task.await??;
 
     let (final_rss_mib, peak_rss_mib) = read_pid_rss_mib(backend_pid);
     let tool_report = tools.map(|tools| tools.into_json(elapsed_secs));
@@ -1362,7 +1422,7 @@ async fn main() -> BoxResult<()> {
         },
         "resources": {
             "drain_ms": round3(drain_ms),
-            "peak_rss_mib": round3(peak_rss_mib),
+            "peak_rss_mib": round3(peak_rss_mib.max(sampled_rss)),
             "final_rss_mib": round3(final_rss_mib),
             "peak_wal_bytes": peak_wal,
             "peak_open_fds": peak_open_fds,

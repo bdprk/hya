@@ -552,6 +552,7 @@ mod tests {
                 restored: hya_native_v3_wire::domain::FileState::Absent,
                 saved,
                 observed: false,
+                pinned: false,
                 error,
             }],
         };

@@ -277,7 +277,7 @@ describe("slash command feedback", () => {
   })
 
   test("/editor and extension commands report their results", async () => {
-    app = await renderApp({ env: { ...process.env, VISUAL: "/bin/false", EDITOR: "/bin/false" }, seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })
+    app = await renderApp({ env: { ...process.env, VISUAL: "false", EDITOR: "false" }, seed: { sessions: [{ id: "s1", agent: "hya-main", workdir: "/workspace", projectId: "prj_work", model: { providerId: "fake", modelId: "model" } }] } })
     await app.controller.submit("/editor", "command")
     expect(app.store.state.dividers.at(-1)?.text).toContain("exited with status 1")
     // The production notice callback writes the extension's notice to the status, inside the command's call.

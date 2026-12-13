@@ -597,7 +597,9 @@ mod oauth {
     };
 
     use crate::provider::{
-        OAuthCredential, OAuthError, OAuthHttpClient, OAuthLoginRequest, oauth::ProviderAuthFlow,
+        OAuthCredential, OAuthError, OAuthHttpClient, OAuthLoginRequest,
+        login::{LoginPrompt, LoginWait},
+        oauth::ProviderAuthFlow,
     };
     use crate::tool_loader::{Attachment, HostRpc, Incoming, Reply};
     use futures::future::BoxFuture;
@@ -957,31 +959,33 @@ mod oauth {
                             return Err(proto_err("unsafe OAuth browser URL"));
                         }
                         validate_hint_query(&url, &pr.secret_query, hint_token, client_id)?;
-                        eprintln!("Open {url}");
-                        if let Some(code) = pr.verification_code {
-                            eprintln!("Enter code {code}");
-                        }
-                        if login.browser.unwrap_or(pr.loopback) {
-                            let mut burl = url;
-                            if let Some(h) = id_token_hint.filter(|_| !pr.secret_query.is_empty()) {
+                        // The secret hint goes only into the URL the browser
+                        // opens on this machine, never into the one shown.
+                        let browser_url = id_token_hint
+                            .filter(|_| !pr.secret_query.is_empty())
+                            .map(|h| {
+                                let mut burl = url.clone();
                                 burl.query_pairs_mut()
                                     .append_pair("id_token_hint", h.expose_secret());
-                            }
-                            let cmd = if cfg!(target_os = "macos") {
-                                "open"
-                            } else {
-                                "xdg-open"
-                            };
-                            let s = burl.as_str().to_owned();
-                            tokio::spawn(async move {
-                                let _ = tokio::process::Command::new(cmd)
-                                    .arg(s)
-                                    .stdout(std::process::Stdio::null())
-                                    .stderr(std::process::Stdio::null())
-                                    .status()
-                                    .await;
+                                SecretString::new(burl.as_str().to_owned())
                             });
-                        }
+                        login
+                            .interaction
+                            .prompt(
+                                LoginPrompt {
+                                    url: url.as_str().to_owned(),
+                                    browser_url,
+                                    verification_code: pr.verification_code.clone(),
+                                    wait: if pr.loopback {
+                                        LoginWait::Callback
+                                    } else {
+                                        LoginWait::Poll
+                                    },
+                                    open_browser: login.browser.unwrap_or(pr.loopback),
+                                },
+                                std::time::Instant::now() + login.timeout,
+                            )
+                            .await?;
                         if pr.loopback {
                             let l = listener
                                 .take()
@@ -1091,6 +1095,9 @@ mod oauth {
         }
         fn supports_loopback(&self) -> bool {
             self.facts.supports_loopback
+        }
+        fn requires_loopback(&self) -> bool {
+            self.facts.loopback_only
         }
         fn supports_revoke(&self) -> bool {
             self.revision >= 3 && self.facts.supports_revoke
