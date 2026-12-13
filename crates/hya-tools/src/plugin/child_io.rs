@@ -583,7 +583,7 @@ impl ChildReaper {
 
 static CHILD_GROUPS: StdMutex<BTreeSet<libc::pid_t>> = StdMutex::new(BTreeSet::new());
 
-pub struct GroupChild(Child);
+pub struct GroupChild(Child, #[cfg(target_os = "macos")] AtomicBool);
 
 impl GroupChild {
     pub fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
@@ -603,7 +603,11 @@ impl GroupChild {
             unreachable!("a newly spawned child has a PID");
         };
         groups.insert(pid as libc::pid_t);
-        Ok(Self(child))
+        Ok(Self(
+            child,
+            #[cfg(target_os = "macos")]
+            AtomicBool::new(false),
+        ))
     }
 
     fn id(&self) -> Option<u32> {
@@ -615,8 +619,21 @@ impl GroupChild {
     }
 
     pub fn kill_group(&self) -> std::io::Result<()> {
-        self.id()
-            .map_or(Ok(()), |pid| kill_group(pid as libc::pid_t))
+        let Some(pid) = self.id() else {
+            return Ok(());
+        };
+        let result = kill_group(pid as libc::pid_t);
+        // On Darwin a second killpg can report EPERM for a dying group
+        // between stop_now and terminate. Never mask a first signal failure.
+        #[cfg(target_os = "macos")]
+        match &result {
+            Ok(()) => self.1.store(true, Ordering::Relaxed),
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) && self.1.load(Ordering::Relaxed) => {
+                return Ok(());
+            }
+            Err(_) => {}
+        }
+        result
     }
 
     pub async fn wait(&mut self) -> std::io::Result<ExitStatus> {

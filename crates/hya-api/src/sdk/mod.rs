@@ -324,6 +324,66 @@ impl Sdk {
             .await?)
     }
 
+    /// Refreshes the bundle catalog. Not bounded by the local-daemon request
+    /// timeout: preparing a generation starts bundle processes.
+    pub async fn refresh_bundles(
+        &self,
+        r: &pb::RefreshBundlesRequest,
+    ) -> SRes<pb::RefreshBundlesResponse> {
+        Ok(self
+            .1
+            .send(Method::POST, "/v2/bundles:refresh", None, Some(r), true)
+            .await?)
+    }
+
+    /// Installs a `.hyabundle` from a path on the server's machine. Not
+    /// bounded by the local-daemon request timeout: the install runs the
+    /// bundle's self-check and a catalog refresh.
+    pub async fn install_bundle(&self, r: &pb::InstallBundleRequest) -> SRes<pb::BundleChange> {
+        Ok(self
+            .1
+            .send(Method::POST, "/v2/bundles:install", None, Some(r), true)
+            .await?)
+    }
+
+    /// Each registry has its own request timeout. Wait for the results from
+    /// all registries, including partial results when one is unavailable.
+    pub async fn search_registry_bundles(
+        &self,
+        query: &str,
+        registry: &str,
+    ) -> SRes<pb::SearchRegistryBundlesResponse> {
+        let q = jq([
+            (!query.is_empty()).then(|| format!("query={}", enc(query))),
+            (!registry.is_empty()).then(|| format!("registry={}", enc(registry))),
+        ]);
+        Ok(self
+            .1
+            .send(Method::GET, "/v2/registry-bundles", q.as_deref(), NB, true)
+            .await?)
+    }
+
+    /// Installs a bundle from the bundle registries. Not bounded by the
+    /// local-daemon request timeout: it downloads archives and runs the
+    /// install's self-checks and a catalog refresh.
+    pub async fn install_registry_bundle(
+        &self,
+        r: &pb::InstallRegistryBundleRequest,
+    ) -> SRes<pb::BundleChange> {
+        let path = "/v2/bundles:install-from-registry";
+        Ok(self.1.send(Method::POST, path, None, Some(r), true).await?)
+    }
+
+    /// Installs or updates several bundles from the registries in one
+    /// batch and one refresh. Not bounded by the local-daemon request
+    /// timeout, for the same reasons as [`Self::install_registry_bundle`].
+    pub async fn update_bundles(&self, r: &pb::UpdateBundlesRequest) -> SRes<pb::BundlesUpdate> {
+        Ok(self
+            .1
+            .send(Method::POST, "/v2/bundles:update", None, Some(r), true)
+            .await?)
+    }
+
     pub async fn bootstrap(&self) -> SRes<pb::Bootstrap> {
         Ok(self.1.get("/v2/bootstrap", self.dq().as_deref()).await?)
     }
@@ -422,6 +482,27 @@ impl Sdk {
         list_interaction_members(id: &str, p: &pb::PageRequest) -> pb::ListInteractionMembersResponse : GET format!("/v2/interactions/{}/members", enc(id)), q = Some(pq(p));
         list_session_grants(id: &str, p: &pb::PageRequest) -> pb::ListSessionGrantsResponse : GET "/v2/permissions/grants", q = Some(format!("session={}&{}", enc(id), pq(p)));
         revoke_session_grant(id: &str, g: &str) -> bool : DELETE format!("/v2/permissions/grants/{}", enc(g)), q = Some(format!("session={}", enc(id))) => pb::RevokeSessionGrantResponse, field.revoked;
+        get_settings() -> pb::SettingsState : GET "/v2/settings";
+        update_settings(r: pb::UpdateSettingsRequest) -> pb::SettingsState : PATCH "/v2/settings", b = &r;
+        list_providers() -> pb::ListProvidersResponse : GET "/v2/providers";
+        get_provider(id: &str) -> pb::ProviderInfo : GET format!("/v2/providers/{}", enc(id));
+        upsert_provider(r: pb::UpsertProviderRequest) -> pb::ProviderUpdate : PUT format!("/v2/providers/{}", enc(&r.provider_id)), b = &r;
+        refresh_provider(id: &str) -> pb::ProviderUpdate : POST format!("/v2/providers/{}/refresh", enc(id)), b = &pb::RefreshProviderRequest { provider_id: id.into(), ..Default::default() };
+        remove_provider(id: &str) -> pb::RemoveProviderResponse : DELETE format!("/v2/providers/{}", enc(id));
+        test_provider_model(id: &str, model: &str) -> pb::TestProviderModelResponse : POST format!("/v2/providers/{}/test", enc(id)), b = &pb::TestProviderModelRequest { provider_id: id.into(), model_id: model.into(), ..Default::default() };
+        set_provider_api_key(id: &str, key: &str) -> pb::SetProviderAuthResponse : PUT format!("/v2/auth/{}", enc(id)), b = &pb::SetProviderAuthRequest { provider_id: id.into(), secret: Some(pb::set_provider_auth_request::Secret::ApiKey(key.into())), ..Default::default() };
+        remove_provider_auth(id: &str) -> pb::RemoveProviderAuthResponse : DELETE format!("/v2/auth/{}", enc(id));
+        list_provider_types() -> pb::ListProviderTypesResponse : GET "/v2/auth/provider-types";
+        start_provider_login(r: pb::StartProviderLoginRequest) -> pb::ProviderLogin : POST "/v2/auth/logins", b = &r;
+        get_provider_login(id: &str, after: u64, wait_ms: u64) -> pb::ProviderLogin : GET format!("/v2/auth/logins/{}", enc(id)), q = Some(format!("after={after}&waitMs={wait_ms}"));
+        answer_provider_login(id: &str, values: std::collections::HashMap<String, String>) -> pb::ProviderLogin : POST format!("/v2/auth/logins/{}/answer", enc(id)), b = &pb::AnswerProviderLoginRequest { login_id: id.into(), values };
+        cancel_provider_login(id: &str) -> pb::ProviderLogin : POST format!("/v2/auth/logins/{}/cancel", enc(id)), b = &pb::CancelProviderLoginRequest { login_id: id.into() };
+        list_bundles(dir: &str) -> pb::ListBundlesResponse : GET "/v2/bundles", q = (!dir.is_empty()).then(|| format!("directory={}", enc(dir)));
+        uninstall_bundle(r: pb::UninstallBundleRequest) -> pb::BundleChange : POST "/v2/bundles:uninstall", b = &r;
+        set_bundle_enabled(r: pb::SetBundleEnabledRequest) -> pb::BundleChange : POST "/v2/bundles:set-enabled", b = &r;
+        list_bundle_registries() -> pb::ListBundleRegistriesResponse : GET "/v2/bundle-registries";
+        add_bundle_registry(name: &str, url: &str) -> pb::BundleRegistryInfo : PUT format!("/v2/bundle-registries/{}", enc(name)), b = &pb::AddBundleRegistryRequest { name: name.into(), url: url.into() };
+        remove_bundle_registry(name: &str) -> pb::RemoveBundleRegistryResponse : DELETE format!("/v2/bundle-registries/{}", enc(name));
         reload_server(r: &pb::ReloadServerRequest) -> pb::ReloadServerResponse : POST "/v2/server:reload", b = r;
         reload_session(r: &pb::ReloadSessionRequest) -> pb::ReloadSessionResponse : POST format!("/v2/sessions/{}/reload", enc(&r.session)), b = r;
         check_update(r: &pb::CheckUpdateRequest) -> pb::CheckUpdateResponse : GET "/v2/system/update/check", q = jq([(!r.version.is_empty()).then(|| format!("version={}", enc(&r.version))), (!r.bundles_mode.is_empty()).then(|| format!("bundlesMode={}", enc(&r.bundles_mode)))]);

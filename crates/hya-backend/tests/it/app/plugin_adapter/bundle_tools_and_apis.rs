@@ -386,7 +386,10 @@ async fn shared_process_launch_policies_respawn_through_owner() {
         assert_eq!(after["env"], "retained");
         assert!(after["metadata"].get("activation_id").is_none());
         if mode != "config" {
-            assert_eq!(after["cwd"], root.to_string_lossy().as_ref());
+            assert_eq!(
+                after["cwd"],
+                root.canonicalize().unwrap().to_string_lossy().as_ref()
+            );
         }
         assert_eq!(
             std::fs::read_to_string(root.join("starts"))

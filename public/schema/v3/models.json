@@ -81,6 +81,14 @@
           },
           "default": {}
         },
+        "proxy": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "HTTP(S) proxy for every request made for this provider, such as `http://127.0.0.1:7890`.\nOverrides `HTTPS_PROXY` / `HTTP_PROXY`. Only `http://` and `https://` URLs; SOCKS is not supported.",
+          "default": null
+        },
         "include": {
           "type": "array",
           "items": {

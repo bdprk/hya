@@ -362,6 +362,7 @@ crate::protojson::impl_de_msg!(
         (path, "path", bytes),
         (before, "before", opt_plain),
         (observed, "observed", plain),
+        (pinned, "pinned", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -373,6 +374,7 @@ crate::protojson::impl_de_msg!(
         (saved, "saved", opt_plain),
         (observed, "observed", plain),
         (error, "error", opt_plain),
+        (pinned, "pinned", plain),
     ]
 );
 crate::protojson::impl_de_msg!(

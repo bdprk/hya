@@ -13,23 +13,9 @@ fn die(code: i32, msg: impl std::fmt::Display) -> ! {
     std::process::exit(code);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_confine(args: &[OsString]) -> ! {
-    use std::{
-        ffi::CString,
-        fs,
-        io::{Error as IoErr, Read as _, Seek as _, SeekFrom},
-        os::unix::ffi::OsStrExt as _,
-        path::Path,
-    };
-    const FILE_MASK: u64 = 1 | 2 | 4 | (1 << 14) | (1 << 15);
-    #[repr(C, packed)]
-    struct PathBeneath(u64, i32);
-    #[repr(C)]
-    struct Bpf(u16, u8, u8, u32);
-    #[repr(C)]
-    struct Fprog(u16, *const Bpf);
-    let fail = |m: &str| -> ! { die(97, format_args!("{m} ({})", IoErr::last_os_error())) };
+    use std::{ffi::CString, fs, io::Error as IoErr, os::unix::ffi::OsStrExt as _, path::Path};
 
     let sep = args
         .iter()
@@ -55,6 +41,48 @@ fn run_confine(args: &[OsString]) -> ! {
         .map(|r| canon(r, "readable path"))
         .collect();
     let exe = canon(&prog[0], "program");
+
+    restrict(&exe, &readable);
+
+    let cs = |b: &[u8], m: &str| CString::new(b).unwrap_or_else(|_| die(97, m));
+    let c_exe = cs(exe.as_os_str().as_bytes(), "program path contains NUL byte");
+    let c_args: Vec<_> = prog
+        .iter()
+        .map(|a| cs(a.as_bytes(), "program argument contains NUL byte"))
+        .collect();
+    let argv: Vec<_> = c_args
+        .iter()
+        .map(|s| s.as_ptr())
+        .chain([std::ptr::null()])
+        .collect();
+    unsafe { libc::execve(c_exe.as_ptr(), argv.as_ptr(), [std::ptr::null()].as_ptr()) };
+    die(
+        98,
+        format_args!(
+            "execve {} failed ({})",
+            exe.display(),
+            IoErr::last_os_error()
+        ),
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn restrict(exe: &std::path::Path, readable: &[std::path::PathBuf]) {
+    use std::{
+        ffi::CString,
+        fs,
+        io::{Error as IoErr, Read as _, Seek as _, SeekFrom},
+        os::unix::ffi::OsStrExt as _,
+        path::Path,
+    };
+    const FILE_MASK: u64 = 1 | 2 | 4 | (1 << 14) | (1 << 15);
+    #[repr(C, packed)]
+    struct PathBeneath(u64, i32);
+    #[repr(C)]
+    struct Bpf(u16, u8, u8, u32);
+    #[repr(C)]
+    struct Fprog(u16, *const Bpf);
+    let fail = |m: &str| -> ! { die(97, format_args!("{m} ({})", IoErr::last_os_error())) };
 
     let abi = unsafe { libc::syscall(444, std::ptr::null::<libc::c_void>(), 0usize, 1u32) };
     if abi < 1 {
@@ -118,7 +146,7 @@ fn run_confine(args: &[OsString]) -> ! {
     if let Some(p) = exe.parent() {
         allow(p, 13);
     }
-    if let Some(interp) = read_elf_interp(&exe) {
+    if let Some(interp) = read_elf_interp(exe) {
         allow(Path::new(&interp), 5);
         if let Ok(real) = fs::canonicalize(&interp) {
             allow(&real, 5);
@@ -170,27 +198,6 @@ fn run_confine(args: &[OsString]) -> ! {
         fail("seccomp filter failed");
     }
 
-    let cs = |b: &[u8], m: &str| CString::new(b).unwrap_or_else(|_| die(97, m));
-    let c_exe = cs(exe.as_os_str().as_bytes(), "program path contains NUL byte");
-    let c_args: Vec<_> = prog
-        .iter()
-        .map(|a| cs(a.as_bytes(), "program argument contains NUL byte"))
-        .collect();
-    let argv: Vec<_> = c_args
-        .iter()
-        .map(|s| s.as_ptr())
-        .chain([std::ptr::null()])
-        .collect();
-    unsafe { libc::execve(c_exe.as_ptr(), argv.as_ptr(), [std::ptr::null()].as_ptr()) };
-    die(
-        98,
-        format_args!(
-            "execve {} failed ({})",
-            exe.display(),
-            IoErr::last_os_error()
-        ),
-    );
-
     fn read_elf_interp(path: &Path) -> Option<String> {
         let (mut f, mut h) = (fs::File::open(path).ok()?, [0u8; 64]);
         f.read_exact(&mut h).ok()?;
@@ -219,7 +226,66 @@ fn run_confine(args: &[OsString]) -> ! {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn restrict(exe: &std::path::Path, readable: &[std::path::PathBuf]) {
+    use std::{
+        ffi::{CStr, CString, c_char},
+        path::Path,
+    };
+
+    unsafe extern "C" {
+        fn sandbox_init(profile: *const c_char, flags: u64, error: *mut *mut c_char) -> i32;
+        fn sandbox_free_error(error: *mut c_char);
+    }
+
+    // Keep the profile and path quoting in sync with confineDarwin in confine.ts.
+    let quote = |path: &Path| {
+        serde_json::to_string(path).unwrap_or_else(|_| die(97, "sandbox paths must be UTF-8"))
+    };
+    let paths = readable
+        .iter()
+        .map(|p| format!("(subpath {})", quote(p)))
+        .collect::<String>();
+    let profile = format!(
+        r#"(version 1)
+        (deny default)
+        (allow process-exec (literal {exe}))
+        (allow process-fork)
+        (allow signal (target self))
+        (allow sysctl-read)
+        (allow mach-lookup)
+        (allow ipc-posix-shm)
+        (allow file-read-metadata)
+        (allow file-read* (literal "/") (literal {exe})
+            (subpath "/usr/lib") (subpath "/usr/share") (subpath "/System")
+            (subpath "/Library/Apple") (subpath "/private/var/db") (subpath "/dev")
+            {paths})
+        (allow file-write* (literal "/dev/null"))"#,
+        exe = quote(exe),
+    );
+    let profile = CString::new(profile).unwrap_or_else(|_| die(97, "invalid sandbox profile"));
+    let mut error = std::ptr::null_mut();
+    // SAFETY: the NUL-terminated profile and output pointer live through the call.
+    if unsafe { sandbox_init(profile.as_ptr(), 0, &mut error) } != 0 {
+        if error.is_null() {
+            die(
+                97,
+                format_args!("sandbox_init failed: {}", std::io::Error::last_os_error()),
+            );
+        }
+        // SAFETY: sandbox_init returned an allocated C string. Copy before freeing it.
+        let message = unsafe { CStr::from_ptr(error) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { sandbox_free_error(error) };
+        die(97, format_args!("sandbox_init failed: {message}"));
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn run_confine(_: &[OsString]) -> ! {
-    die(97, "native hya __confine is only supported on Linux");
+    die(
+        97,
+        "native hya __confine is only supported on Linux and macOS",
+    );
 }
