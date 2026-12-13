@@ -144,28 +144,6 @@ pub fn projection_to_messages(
     out
 }
 
-fn read_image(part: &PP) -> Option<(&str, &Value)> {
-    let PP::Tool {
-        name,
-        state: TS::Completed { output, .. },
-        eviction_notice: None,
-        ..
-    } = part
-    else {
-        return None;
-    };
-    if name.as_str() != "read" {
-        return None;
-    }
-    let [file] = output.get("attachments")?.as_array()?.as_slice() else {
-        return None;
-    };
-    Some((
-        file.get("url")?.as_str()?.strip_prefix("data:image/")?,
-        output,
-    ))
-}
-
 fn is_bare_transient(t: &str) -> bool {
     let headless = t.strip_prefix("HEADLESS RUN — ").is_some_and(|r| {
         ["TIME: ", "FINAL ", "clock: "]
@@ -287,40 +265,34 @@ pub fn map_parts(parts: &[PP]) -> Vec<P> {
     map_step_parts(parts, 0)
 }
 
+fn earlier_read(output: &Value, guided: &mut bool) -> Option<Value> {
+    let fields = output.as_object()?;
+    let [file] = fields.get("attachments")?.as_array()?.as_slice() else {
+        return None;
+    };
+    file.get("url")?.as_str()?.strip_prefix("data:image/")?;
+    let text = fields.get("output")?.as_str()?;
+    let note = if *guided {
+        "Earlier image omitted."
+    } else {
+        *guided = true;
+        "Earlier image omitted. To compare images, read small ones together in one step or measure them with code."
+    };
+    // Omit expired attachments before cloning. A long turn can hold many MiB.
+    let mut kept: serde_json::Map<_, _> = fields
+        .iter()
+        .filter(|(k, _)| k.as_str() != "attachments")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    kept.insert(
+        "output".into(),
+        Value::String(format!("{text}\n\n[{note}]")),
+    );
+    Some(Value::Object(kept))
+}
+
 fn map_step_parts(parts: &[PP], start: usize) -> Vec<P> {
     let mut guided = false;
-    let mut read_output = |index: usize| {
-        let (data, output) = read_image(&parts[index])?;
-        let fields = output.as_object()?;
-        let text = fields.get("output")?.as_str()?;
-        let note = if index < start {
-            "Earlier image omitted. Use your observations or inspect the file with code."
-        } else if !guided
-            && parts[..start]
-                .iter()
-                .rev()
-                .filter_map(read_image)
-                .filter(|&(url, _)| url == data)
-                .nth(1)
-                .is_some()
-        {
-            guided = true;
-            "These image bytes have been returned several times. To compare images, read small ones together in one step or measure them with code. Record key details before the next step."
-        } else {
-            return None;
-        };
-        // Omit expired attachments before cloning. A long turn can hold many MiB.
-        let mut kept: serde_json::Map<_, _> = fields
-            .iter()
-            .filter(|(k, _)| index >= start || k.as_str() != "attachments")
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        kept.insert(
-            "output".into(),
-            Value::String(format!("{text}\n\n[{note}]")),
-        );
-        Some(Value::Object(kept))
-    };
     parts
         .iter()
         .enumerate()
@@ -356,7 +328,10 @@ fn map_step_parts(parts: &[PP], start: usize) -> Vec<P> {
                         input: input.clone(),
                         output: match eviction_notice {
                             Some(n) => Value::String(n.clone()),
-                            None => read_output(index).unwrap_or_else(|| output.clone()),
+                            None if index < start && name.as_str() == "read" => {
+                                earlier_read(output, &mut guided).unwrap_or_else(|| output.clone())
+                            }
+                            None => output.clone(),
                         },
                         time_ms: *time_ms,
                     },
@@ -541,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn image_comparison_hint_follows_only_a_repeated_result() {
+    fn image_advice_appears_once_with_the_first_visible_omission() {
         let (session, message) = (SessionId::new(), MessageId::new());
         let mut proj = Projection::default();
         apply_ev(
@@ -596,9 +571,10 @@ mod tests {
                 &AttachmentData::new(),
             );
             let wire = serde_json::to_string(&messages).unwrap();
+            assert_eq!(wire.matches("Earlier image omitted.").count(), step);
             assert_eq!(
                 wire.matches("compare images").count(),
-                usize::from(step == 4)
+                usize::from(step > 0)
             );
             assert!(wire.contains(&url));
             assert_eq!(wire.matches("data:image/").count(), 1);
@@ -607,8 +583,7 @@ mod tests {
             assert_eq!(stored.matches("data:image/").count(), step + 1);
         }
 
-        // The first look has been evicted. The fifth read is now only the second
-        // visible occurrence of the original image.
+        // An eviction takes precedence. Two reads from the current step stay visible.
         let mut parts = proj.session.messages[0].parts[..5].to_vec();
         let PP::Tool {
             eviction_notice, ..
@@ -617,10 +592,11 @@ mod tests {
             unreachable!()
         };
         *eviction_notice = Some("result evicted".into());
-        let wire = serde_json::to_string(&map_step_parts(&parts, 4)).unwrap();
+        let wire = serde_json::to_string(&map_step_parts(&parts, 3)).unwrap();
         assert!(wire.contains("result evicted"));
-        assert!(!wire.contains("compare images"));
-        assert_eq!(wire.matches("data:image/").count(), 1);
+        assert_eq!(wire.matches("Earlier image omitted.").count(), 2);
+        assert_eq!(wire.matches("compare images").count(), 1);
+        assert_eq!(wire.matches("data:image/").count(), 2);
     }
 
     #[test]

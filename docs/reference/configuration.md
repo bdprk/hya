@@ -437,7 +437,7 @@ cost = { input = 0.55, output = 2.19, cache_read = 0.14 }
 
 For protocols that support tool-result images, Hya forwards images from tools such as `read` on the next model request when `modalities.input` includes `image` or the model's image support is unknown. An explicit input list without `image`, such as `modalities.input = ["text"]`, disables this forwarding. A custom model can have unknown image support when `catalog.models_dev = false` and `modalities.input` is omitted.
 
-An image from `read` is visible for one step. Later requests keep the result text and a short note in place of the image. The session retains the original result. To compare small images, request them together in that step. When a read returns the same image data for at least the third time in the visible assistant turn, Hya adds a comparison tip to the current request. It still reads the file every time.
+An image from `read` is visible for one step. Later requests keep the result text and mark each omitted image. Only the first visible omission in each assistant message includes advice on comparing images. To compare small images, request them together in one step. Hya reads the file every time and retains the original results in the session.
 
 Local Ollama model pin:
 
