@@ -15,7 +15,7 @@ use crate::app::config::ModelEntryOverride;
 use crate::app::provider_control::{ProviderChange, ProviderKeySource};
 use crate::app::{AgentModelIdentity, PersistentAgentModelControl, ProviderManager};
 use crate::bundle::BundleError;
-use crate::bundle_tooling::admin::BundleManager;
+use crate::bundle_tooling::admin::{BundleManager, RegistryView};
 use crate::core_kernel::CoreError;
 use crate::engine::{AgentEffortSource, CatalogScope, TurnBinding, permission_mode};
 use crate::provider::{
@@ -278,6 +278,37 @@ pub(super) async fn bundle_verb(
             shared_change = target.is_none();
             (req.bundle_id, req.directory)
         }
+        "install-from-registry" => {
+            let req: pb::InstallRegistryBundleRequest = parse(body)?;
+            catalog_scope(&st, &req.directory).await?;
+            let registry = Some(req.registry.trim()).filter(|r| !r.is_empty());
+            let id = bundles_mgr(&st)?
+                .install_from_registry(&req.bundle, registry, req.overwrite)
+                .await
+                .map_err(bundle_err)?;
+            shared_change = true;
+            (id, req.directory)
+        }
+        "update" => {
+            let req: pb::UpdateBundlesRequest = parse(body)?;
+            catalog_scope(&st, &req.directory).await?;
+            let registry = Some(req.registry.trim()).filter(|r| !r.is_empty());
+            let mgr = bundles_mgr(&st)?;
+            let bundle_ids = mgr
+                .update_from_registry(&req.bundles, registry)
+                .await
+                .map_err(bundle_err)?;
+            // One refresh for the whole batch: sessions move to a single new
+            // bundle generation.
+            mgr.refresh_other_profiles();
+            st.engine.invalidate_catalog_inputs();
+            let refresh = refresh_scope(&st, &req.directory, None).await?;
+            return Ok(Json(pb::BundlesUpdate {
+                bundle_ids,
+                refresh: Some(refresh),
+            })
+            .into_response());
+        }
         "set-enabled" => {
             let req: pb::SetBundleEnabledRequest = parse(body)?;
             catalog_scope(&st, &req.directory).await?;
@@ -300,6 +331,69 @@ pub(super) async fn bundle_verb(
     })
     .into_response())
 }
+
+fn registry_info(r: RegistryView) -> pb::BundleRegistryInfo {
+    pb::BundleRegistryInfo {
+        name: r.name,
+        url: r.url,
+        official: r.official,
+    }
+}
+
+ep!(get list_bundle_registries(st) -> pb::ListBundleRegistriesResponse {
+    let registries = bundles_mgr(&st)?.registries().await.map_err(bundle_err)?;
+    pb::ListBundleRegistriesResponse {
+        registries: registries.into_iter().map(registry_info).collect(),
+    }
+});
+
+ep!(path_json add_bundle_registry(st, name, req: pb::AddBundleRegistryRequest) -> pb::BundleRegistryInfo {
+    if !req.name.is_empty() && req.name != name {
+        return Err(V2Error::invalid_argument(format!(
+            "body name `{}` does not match path name `{name}`",
+            req.name
+        )));
+    }
+    registry_info(bundles_mgr(&st)?.add_registry(name, req.url).await.map_err(bundle_err)?)
+});
+
+ep!(path remove_bundle_registry(st, name) -> pb::RemoveBundleRegistryResponse {
+    let left = bundles_mgr(&st)?.remove_registry(name).await.map_err(bundle_err)?;
+    pb::RemoveBundleRegistryResponse {
+        registries: left.into_iter().map(registry_info).collect(),
+    }
+});
+
+ep!(get_q search_registry_bundles(st, req: pb::SearchRegistryBundlesRequest) -> pb::SearchRegistryBundlesResponse {
+    let registry = Some(req.registry.trim()).filter(|r| !r.is_empty());
+    let found = bundles_mgr(&st)?
+        .search_registries(&req.query, registry)
+        .await
+        .map_err(bundle_err)?;
+    pb::SearchRegistryBundlesResponse {
+        bundles: found
+            .offers
+            .into_iter()
+            .map(|o| pb::RegistryBundle {
+                id: o.entry.id,
+                summary: o.entry.summary,
+                latest_version: o.entry.latest_version,
+                runtime_kind: o.entry.runtime_kind,
+                trust_tier: o.entry.trust_tier,
+                capabilities: o.entry.capabilities,
+                tags: o.entry.tags,
+                supported_targets: o.entry.supported_targets,
+                registry: o.registry,
+                installed_version: o.installed_version.unwrap_or_default(),
+            })
+            .collect(),
+        errors: found
+            .errors
+            .into_iter()
+            .map(|(registry, message)| pb::BundleRegistryError { registry, message })
+            .collect(),
+    }
+});
 
 pub(crate) async fn bundle_summaries(
     st: &ServerState,
@@ -464,17 +558,19 @@ pub(crate) fn provider_rows(
             pb::AuthStatus::Credentialed
         }) as i32
     };
-    let mk =
-        |id: &str, auth, result: &str, kind, base_url, ks: ProviderKeySource| pb::ProviderSummary {
+    let mk = |id: &str, auth, result: &str, kind, base_url, proxy, ks: ProviderKeySource| {
+        pb::ProviderSummary {
             id: id.into(),
             name: id.into(),
             auth,
             result: result.into(),
             kind,
             base_url,
+            proxy,
             key_source: ks.as_str().into(),
             ..Default::default()
-        };
+        }
+    };
     let mut rows = BTreeMap::new();
     for p in snap.providers() {
         let cfg = settings.get(&p.provider_id);
@@ -500,13 +596,13 @@ pub(crate) fn provider_rows(
             },
             |c| c.kind.clone(),
         );
-        let (base_url, ks) = cfg.map_or_else(
-            || (String::new(), ProviderKeySource::None),
-            |c| (c.base_url.clone(), c.key_source),
+        let (base_url, proxy, ks) = cfg.map_or_else(
+            || (String::new(), String::new(), ProviderKeySource::None),
+            |c| (c.base_url.clone(), c.proxy.clone(), c.key_source),
         );
         rows.insert(
             p.provider_id.clone(),
-            mk(&p.provider_id, auth, res, kind, base_url, ks),
+            mk(&p.provider_id, auth, res, kind, base_url, proxy, ks),
         );
     }
     for (id, c) in &settings {
@@ -517,6 +613,7 @@ pub(crate) fn provider_rows(
                 "unavailable",
                 c.kind.clone(),
                 c.base_url.clone(),
+                c.proxy.clone(),
                 c.key_source,
             )
         });
@@ -529,7 +626,7 @@ pub(crate) fn provider_rows(
     rows.into_values().collect()
 }
 
-fn provider_info(st: &ServerState, pid: &str) -> Option<pb::ProviderInfo> {
+pub(super) fn provider_info(st: &ServerState, pid: &str) -> Option<pb::ProviderInfo> {
     let snap = st.engine.provider_catalog_snapshot();
     let summary = provider_rows(st, &snap).into_iter().find(|r| r.id == pid)?;
     let models = model_rows(&snap)
@@ -581,7 +678,8 @@ ep!(path_json upsert_provider(st, pid, req: pb::UpsertProviderRequest) -> pb::Pr
     check_pid(&pid)?;
     if pid == "hya" { return Err(V2Error::invalid_argument("provider id `hya` is reserved for the offline provider")); }
     let key = req.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
-    p_update(&st, &pid, p_ctrl(&st)?.upsert_provider(&pid, req.kind.trim(), req.base_url.trim(), key).await?)
+    let proxy = req.proxy.as_deref().map(str::trim);
+    p_update(&st, &pid, p_ctrl(&st)?.upsert_provider(&pid, req.kind.trim(), req.base_url.trim(), key, proxy).await?)
 });
 pub(super) async fn refresh_provider(
     State(st): State<ServerState>,
@@ -1063,6 +1161,12 @@ pub(super) async fn set_provider_auth(
         discovery: ch.discovery,
     }))
 }
+ep!(path remove_provider(st, pid) -> pb::RemoveProviderResponse {
+    check_pid(&pid)?;
+    let (removed, references) = p_ctrl(&st)?.remove_provider(&pid).await?;
+    st.notify_catalog_updated();
+    pb::RemoveProviderResponse { removed, references }
+});
 ep!(path remove_provider_auth(st, pid) -> pb::RemoveProviderAuthResponse {
     check_pid(&pid)?;
     let ch = p_ctrl(&st)?.remove_key(&pid).await?;

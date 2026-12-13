@@ -51,6 +51,7 @@ use pb::{
 type Editor = ConnectionTo<Client>;
 type Live<'a> = BoxStream<'a, std::result::Result<pb::StreamFrame, SdkError>>;
 type SdkRes<T> = std::result::Result<T, SdkError>;
+const TURN_POLL: Duration = Duration::from_millis(350);
 const BUSY_MS: [u64; 10] = [100, 150, 250, 400, 600, 800, 1000, 1000, 1000, 1000];
 const GROUP_ALLOW: [(&str, &str, ASc); 4] = [
     ("allow_step", "Allow for this step", ASc::Step),
@@ -1830,6 +1831,35 @@ impl<'a> Output<'a> {
         Ok(())
     }
 
+    async fn drain_turn(&mut self, live: &mut Live<'_>) -> Result<()> {
+        // WaitTurn can beat the live-only compaction frames. Read through the
+        // assistant's finish, bounded by one poll interval if the stream stalls.
+        let deadline = tokio::time::Instant::now() + TURN_POLL;
+        loop {
+            let awaiting_finish = self.6 & 2 != 0
+                && self
+                    .11
+                    .as_deref()
+                    .and_then(|id| self.4.message(id))
+                    .is_none_or(|m| {
+                        m.finish == FinishReason::Unspecified as i32
+                            || m.finish == FinishReason::ToolCalls as i32
+                    });
+            let next = if awaiting_finish {
+                tokio::time::timeout_at(deadline, live.next()).await.ok()
+            } else {
+                live.next().now_or_never()
+            };
+            let Some(Some(Ok(frame))) = next else { break };
+            let Some(event) = ev_of(frame) else {
+                self.resync();
+                break;
+            };
+            self.event(event).await?;
+        }
+        Ok(())
+    }
+
     async fn drive(
         &mut self,
         mut live: Live<'_>,
@@ -1838,7 +1868,7 @@ impl<'a> Output<'a> {
         let sdk = self.0.sdk();
         let (sid, turn, mut cancelling) = (self.0.id.clone(), self.2.clone(), false);
         loop {
-            let wait = sdk.wait_turn(&sid, &turn, Duration::from_millis(350));
+            let wait = sdk.wait_turn(&sid, &turn, TURN_POLL);
             tokio::pin!(wait);
             let mut reconn = false;
             let info = loop {
@@ -1873,10 +1903,8 @@ impl<'a> Output<'a> {
                 TurnState::try_from(info.state)
             {
                 self.8.clear();
-                while let Some(Some(Ok(frame))) = live.next().now_or_never() {
-                    if let Some(event) = ev_of(frame) {
-                        self.event(event).await?;
-                    }
+                if !reconn {
+                    self.drain_turn(&mut live).await?;
                 }
                 self.replay().await?;
                 // A side call or descendant may have recorded cost after the latest

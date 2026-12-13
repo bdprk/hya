@@ -13,7 +13,8 @@ import { scopeContext, validateContributions, validateRenderNode } from "../src/
 import { defaultPaneLayout, parsePaneLayout, setPaneKind, splitPane } from "../src/state/panes"
 import { createAppStore } from "../src/state/store"
 
-const temp = mkdtempSync(join(tmpdir(), "hya-tui-ext-"))
+// The sandbox canonicalizes all readable paths, including macOS's /var symlink.
+const temp = realpathSync(mkdtempSync(join(tmpdir(), "hya-tui-ext-")))
 afterAll(() => rmSync(temp, { recursive: true, force: true }))
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex")
@@ -153,6 +154,27 @@ describe("wire validation, catalog, sandbox plans, and bare/layout state", () =>
     expect(plan.warning).toContain("Landlock is not available")
     await expect(planSandbox({ ...req, policy: "required" })).rejects.toThrow("Landlock is not available")
   })
+
+  for (const platform of ["darwin", "linux"] as const) {
+    test(`${platform} probes the native sandbox first, coalesces starts, and falls back to Bun`, async () => {
+      const argv = ["/bun", "main.ts"], confineBin = "/hya", readable = ["/opt/sdk"]
+      const request = { argv, readable, platform, confineBin, policy: "required" as const }
+      const native = [confineBin, "__confine", ...readable, "--"]
+      const fallback = [argv[0]!, "--config=/dev/null", confineScript, ...readable, "--"]
+      const probes: string[][] = []
+      const probe = async (cmd: string[]) => { probes.push(cmd); return undefined }
+      const plans = await Promise.all([planSandbox({ ...request, probe }), planSandbox({ ...request, probe })])
+      expect(plans[0]).toEqual({ argv: [...native, ...argv], isolated: true })
+      expect(plans[1]).toEqual(plans[0])
+      expect(probes).toEqual([[...native, "/bun", "--version"]])
+
+      probes.length = 0
+      const legacy = async (cmd: string[]) => { probes.push(cmd); return cmd[0] === confineBin ? "unknown command" : undefined }
+      expect(await planSandbox({ ...request, probe: legacy })).toEqual({ argv: [...fallback, ...argv], isolated: true })
+      expect(probes).toEqual([[...native, "/bun", "--version"], [...fallback, "/bun", "--version"]])
+      await expect(planSandbox({ ...request, probe: async () => "unavailable" })).rejects.toThrow(SandboxUnavailableError)
+    })
+  }
 
   test("extension pane layout validation and bare-mode settled() / catalogFailed() visibility", async () => {
     const layout = splitPane(defaultPaneLayout(), "vertical", "extension", false, "acme/git#git")
@@ -384,39 +406,46 @@ describe("extension processes & security boundaries (real SDK, real bun)", () =>
     ])
   }, 25_000)
 
-  ;(osUsable ? test.concurrent : test.skip)("OS confinement blocks secrets/writes/network/spawn and required sandbox runs confined on fresh cache", async () => {
-    await using server = Bun.serve({ port: 0, fetch: () => new Response("reachable") })
-    const dir = mkdtempSync(join(tmpdir(), "hya-confine-")), secret = join(temp, "secret.txt")
-    await Bun.write(secret, "secret")
-    await Bun.write(join(dir, "probe.ts"), `import { readFileSync, writeFileSync } from "node:fs"
+  for (const confineBin of [undefined, ...(process.env.HYA_BIN ? [process.env.HYA_BIN] : [])]) {
+    ;(osUsable ? test.concurrent : test.skip)(`${confineBin ? "native" : "Bun"} OS confinement blocks secrets/writes/network/spawn and runs the extension host on fresh cache`, async () => {
+      await using server = Bun.serve({ port: 0, fetch: () => new Response("reachable") })
+      const dir = mkdtempSync(join(temp, 'confine "quoted" ')), secret = `${dir}-secret.txt`
+      await Bun.write(secret, "secret")
+      await Bun.write(join(dir, "probe.ts"), `import { readFileSync, writeFileSync } from "node:fs"
 import { dlopen, FFIType, ptr } from "bun:ffi"
-const libc = dlopen("libc.so.6", { syscall: { args: [FFIType.i64, FFIType.u64, FFIType.u64], returns: FFIType.i64 } })
 const r = {}, go = async (k, f) => { try { await f(); r[k] = "allowed" } catch { r[k] = "blocked" } }
 await go("own", () => readFileSync(${JSON.stringify(join(dir, "probe.ts"))}))
 await go("secret", () => readFileSync(${JSON.stringify(secret)}))
 await go("write", () => writeFileSync(${JSON.stringify(join(temp, "written.txt"))}, "x"))
 await go("tcp", async () => { await fetch(${JSON.stringify(server.url.href)}) })
 await go("spawn", () => { if (!Bun.spawnSync(["/bin/sh", "-c", "true"]).success) throw new Error("failed") })
-await go("io_uring", () => { if (libc.symbols.syscall(425n, 1n, BigInt(ptr(new Uint8Array(120)))) < 0n) throw new Error("failed") })
+if (process.platform === "linux") {
+  const libc = dlopen("libc.so.6", { syscall: { args: [FFIType.i64, FFIType.u64, FFIType.u64], returns: FFIType.i64 } })
+  await go("io_uring", () => { if (libc.symbols.syscall(425n, 1n, BigInt(ptr(new Uint8Array(120)))) < 0n) throw new Error("failed") })
+}
 console.log(JSON.stringify(r))`)
-    const run = async (argv: string[]) => JSON.parse(await new Response(Bun.spawn(argv, { stdout: "pipe", stderr: "inherit" }).stdout).text())
-    const bun = realpathSync(process.execPath)
-    const [unconfined, confined] = await Promise.all([
-      run([bun, join(dir, "probe.ts")]),
-      run([bun, confineScript, dir, "--", bun, join(dir, "probe.ts")]),
-    ])
-    // io_uring may be disabled on the host (sysctl, container seccomp), so only the confined result is fixed.
-    expect(unconfined).toEqual({ own: "allowed", secret: "allowed", write: "allowed", tcp: "allowed", spawn: "allowed", io_uring: unconfined.io_uring })
-    expect(confined).toEqual({ own: "allowed", secret: "blocked", write: "blocked", tcp: "blocked", spawn: "blocked", io_uring: "blocked" })
-    rmSync(dir, { recursive: true, force: true })
+      const run = async (argv: string[]) => JSON.parse(await new Response(Bun.spawn(argv, { stdout: "pipe", stderr: "inherit" }).stdout).text())
+      const bun = realpathSync(process.execPath)
+      const argv = [bun, join(dir, "probe.ts")]
+      const plan = await planSandbox({ argv, readable: [dir], policy: "required", confineBin })
+      expect(plan.argv[0]).toBe(confineBin ?? bun)
+      const [unconfined, confined] = await Promise.all([
+        run(argv),
+        run(plan.argv),
+      ])
+      // io_uring may be disabled on the host (sysctl, container seccomp), so only the confined result is fixed.
+      expect(unconfined).toEqual({ own: "allowed", secret: "allowed", write: "allowed", tcp: "allowed", spawn: "allowed", ...(process.platform === "linux" && { io_uring: unconfined.io_uring }) })
+      expect(confined).toEqual({ own: "allowed", secret: "blocked", write: "blocked", tcp: "blocked", spawn: "blocked", ...(process.platform === "linux" && { io_uring: "blocked" }) })
+      rmSync(dir, { recursive: true, force: true })
 
-    const extensions = manager({ sandbox: "required", cacheRoot: join(temp, "first-run", "cache") })
-    await extensions.prewarm()
-    await extensions.load([catalogRow("acme/confined", { "tui/main.ts": `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerPanel({ id: "p", title: "P", render: () => "confined" }) } })` }, ["tui.panel"])], local)
-    expect(extensions.list()[0]).toMatchObject({ state: "running", isolated: true })
-    expect(await until(() => extensions.panelView("acme/confined#p", 10, 1).node, "confined")).toEqual({ kind: "text", text: "confined" })
-    await extensions.stopAll()
-  }, 25_000)
+      const extensions = manager({ confineBin, sandbox: "required", cacheRoot: join(temp, "first-run", confineBin ? "native" : "bun") })
+      await extensions.prewarm()
+      await extensions.load([catalogRow("acme/confined", { "tui/main.ts": `import { defineTuiExtension } from "@hya/tui-sdk"; export default defineTuiExtension({ activate(api) { api.registerPanel({ id: "p", title: "P", render: () => "confined" }) } })` }, ["tui.panel"])], local)
+      expect(extensions.list()[0]).toMatchObject({ state: "running", isolated: true })
+      expect(await until(() => extensions.panelView("acme/confined#p", 10, 1).node, "confined")).toEqual({ kind: "text", text: "confined" })
+      await extensions.stopAll()
+    }, 25_000)
+  }
 
   test.concurrent("command permissions, ui.release, onResult round-trip (ok & HttpError), and serialized key ordering", async () => {
     const src = `import { defineTuiExtension } from "@hya/tui-sdk"
@@ -608,7 +637,7 @@ export default defineTuiExtension({ activate(api) {
     } finally { await m.stopAll() }
   }, 20_000)
 
-  test.concurrent("remote extensions enforce the bundling boundary and Landlock cache-dir isolation", async () => {
+  test.concurrent("remote extensions enforce the bundling boundary and OS sandbox cache-dir isolation", async () => {
     const root = join(temp, "bundle-boundary-best-effort"), remote = "https://remote.example", macroMarker = join(temp, "macro-marker")
     const launches: string[][] = []
     const spawn: Spawn = (argv) => {

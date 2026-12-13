@@ -1364,8 +1364,17 @@ rpc_impl! { session_store {
     },
     append_extension_event(self, c, r: h::AppendExtensionEventRequest) -> h::AppendExtensionEventResponse => {
         let m = &r.message;
-        let (fence, sess, payload) = (self.fence(m.fence.as_ref()).await?, parse(&m.session)?, body(&r, &m.payload)?);
         self.own(&m.bundle, "append_extension_event")?;
+        let (sess, payload) = (parse(&m.session)?, body(&r, &m.payload)?);
+        // A tool can echo the calling turn's fence even when another bundle owns the
+        // session lease. Storage still checks the actor claim atomically on append.
+        let (fence, _active) = if m.fence.is_some() && let Ok(scope) = c.tool_scope()
+            && scope.ctx.session == Some(sess) && scope.metadata.fence == m.fence
+        {
+            (scope.ctx.operation.actor_claim(), Some(scope.active()?))
+        } else {
+            (self.fence(m.fence.as_ref()).await?, None)
+        };
         let entry = self.host.append_extension_event(sess, &m.bundle, &m.kind, payload, fence).await.he()?;
         ok_with(|out| { out.message.envelope = Some(bounded_envelope(out, &entry, c.options.encoding)?); Ok(()) })
     },
@@ -1977,6 +1986,29 @@ mod tests {
     }
 
     impl abi::HostRuntime for CountingHost {
+        fn append_extension_event<'a>(
+            &'a self,
+            session: SessionId,
+            bundle: &'a str,
+            kind: &'a str,
+            payload: Value,
+            claim: Option<ActorClaim>,
+        ) -> BoxFuture<'a, std::result::Result<p::Envelope, abi::HostError>> {
+            assert_eq!(claim.unwrap().actor_id, session);
+            let event = p::Event::Extension {
+                session,
+                bundle: bundle.into(),
+                kind: kind.into(),
+                payload,
+            };
+            Box::pin(async move {
+                Ok(self
+                    .append_events(session, claim, vec![event])
+                    .await?
+                    .remove(0))
+            })
+        }
+
         fn append_events<'a>(
             &'a self,
             _session: SessionId,
@@ -1997,6 +2029,142 @@ mod tests {
                     .collect())
             })
         }
+    }
+
+    #[tokio::test]
+    async fn failed_uri_effect_keeps_only_the_earlier_local_write() {
+        use crate::tool::{PermissionModel, PermissionPlane, PermissionPolicy, ToolCtx};
+
+        let dir = tempfile::tempdir().unwrap();
+        let wd = dir.path().canonicalize().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let scope = ToolScope {
+            ctx: ToolCtx::new(
+                wd.clone(),
+                PermissionPlane::new(PermissionPolicy::with_mode(PermissionModel::Bypass)).0,
+                CancellationToken::new(),
+            ),
+            name: "test".into(),
+            metadata: Default::default(),
+            expired: CancellationToken::new(),
+            reserve: None,
+            extend: Some(Arc::new({
+                let captured = captured.clone();
+                move |targets, write| {
+                    assert!(write);
+                    for target in targets {
+                        let path = PathBuf::from(target);
+                        if path.is_absolute() {
+                            assert!(!path.exists());
+                            captured.lock().unwrap().push(path);
+                        }
+                    }
+                    Box::pin(async { Ok(()) })
+                }
+            })),
+            effects: Default::default(),
+            reverse_calls: Default::default(),
+            permit: Default::default(),
+        };
+        let call = Incoming::for_test(CallOptions::default());
+        let mut req = Request::default();
+        let mut reply = Request::default();
+        let first = text_att(&mut req, "partial".into()).unwrap();
+        let second = json(&mut req, &serde_json::json!({})).unwrap();
+        for (uri, content) in [("local://first", first), ("local://second", second)] {
+            let effect = h::tool_effect::Effect::WriteUri(h::UriWriteEffect {
+                uri: uri.into(),
+                content: Some(content),
+            });
+            let result = apply_effect(&call, &scope, &mut req, &mut reply, Some(effect)).await;
+            if uri == "local://first" {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().code, STATUS_INVALID_ARGUMENT);
+            }
+        }
+        let first = wd.join(".hya/local/first");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "partial");
+        assert_eq!(*captured.lock().unwrap(), [first]);
+    }
+
+    #[tokio::test]
+    async fn tool_can_append_its_own_extension_only_with_its_calling_turns_fence() {
+        use crate::tool::{PermissionPlane, PermissionPolicy, ToolCtx};
+
+        let id = "third-party/tool";
+        let session = SessionId::new();
+        let claim = ActorClaim {
+            actor_id: session,
+            epoch: ActorEpoch::from_storage(3),
+            owner_run_id: p::OwnerRunId::new(),
+        };
+        let fence = super::super::exports::wire_actor_claim(claim, id);
+        let mut ctx = ToolCtx::new(
+            std::env::temp_dir(),
+            PermissionPlane::new(PermissionPolicy::default()).0,
+            CancellationToken::new(),
+        );
+        ctx.session = Some(session);
+        ctx.operation = ctx.operation.with_actor_claim(Some(claim));
+        let tool = Arc::new(ToolScope {
+            ctx,
+            name: "test".into(),
+            metadata: bundle::ToolCallContext {
+                session: session.to_string(),
+                fence: Some(fence.clone()),
+                ..Default::default()
+            },
+            expired: CancellationToken::new(),
+            reserve: None,
+            extend: None,
+            effects: Default::default(),
+            reverse_calls: Default::default(),
+            permit: Default::default(),
+        });
+        let appended = Arc::new(AtomicUsize::new(0));
+        let host = Arc::new(CountingHost {
+            appended: appended.clone(),
+        });
+        let dispatch = runtime_host_rpc(id, host, None).dispatch.unwrap();
+        let append = |target: SessionId, bundle: &str, fence: w::SessionFence| {
+            let call = Incoming::for_test(CallOptions {
+                interface_id: session_store::ID,
+                method_id: session_store::APPEND_EXTENSION_EVENT.id.method,
+                encoding: ENCODING_PROTOBUF,
+                context_token: 1,
+                budget_ns: 0,
+                deadline_mono_ns: 0,
+            });
+            call.set_test_scope(super::super::control::Scope {
+                tool: Some(tool.clone()),
+                ..Default::default()
+            });
+            let mut pkt = Packet::<_, Attachment>::new(h::AppendExtensionEventRequest {
+                session: target.to_string(),
+                bundle: bundle.into(),
+                kind: "note".into(),
+                fence: Some(fence),
+                payload: None,
+            });
+            pkt.message.payload = Some(json(&mut pkt, &serde_json::json!({})).unwrap());
+            dispatch(call, pkt.encode(ENCODING_PROTOBUF).unwrap())
+        };
+        assert_eq!(append(session, id, fence.clone()).await.code, STATUS_OK);
+        assert_ne!(
+            append(SessionId::new(), id, fence.clone()).await.code,
+            STATUS_OK
+        );
+        assert_eq!(
+            append(session, "other/tool", fence.clone()).await.code,
+            STATUS_PERMISSION_DENIED
+        );
+        let mut stale = fence.clone();
+        stale.epoch -= 1;
+        assert_ne!(append(session, id, stale).await.code, STATUS_OK);
+        tool.expired.cancel();
+        assert_eq!(append(session, id, fence).await.code, STATUS_CANCELLED);
+        assert_eq!(appended.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

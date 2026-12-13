@@ -2,8 +2,6 @@
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
-use std::io::{self, Read as _, Write as _};
-use std::os::fd::{AsFd as _, AsRawFd as _};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,6 +28,7 @@ use crate::provider::http::{
     AccountLister, AccountRefresher, AccountResolver, AuthRefresher, CredentialResolver,
     ModelLimitOverride, ModelMetadata, ResolvedAccount, RetryConfig, retry_delay,
 };
+use crate::provider::login::{LoginPrompt, LoginWait};
 use crate::provider::router::BatchEventStream;
 use crate::provider::{
     AuthPresence, Capabilities, CatalogFailure, CompletionRequest, Decoder, DiscoveredModel,
@@ -121,6 +120,7 @@ impl ProcessProviderKind {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn call_models(
         &self,
         provider_id: &str,
@@ -128,6 +128,7 @@ impl ProcessProviderKind {
         base_url: &str,
         credential: Option<RouteCredential>,
         headers: &BTreeMap<String, String>,
+        proxy: Option<&str>,
         timeout: Duration,
     ) -> Result<ProviderModelsResult, CatalogFailure> {
         let params = ProviderModelsParams {
@@ -142,6 +143,7 @@ impl ProcessProviderKind {
                 }
             }),
             headers: headers.clone(),
+            proxy: proxy.map(str::to_owned),
         };
         match self.conn.call_provider_models(params, timeout).await {
             Ok(res) => Ok(res),
@@ -157,6 +159,7 @@ impl ProcessProviderKind {
         base_url: &str,
         credential: Option<RouteCredential>,
         headers: &BTreeMap<String, String>,
+        proxy: Option<&str>,
     ) -> ProviderDiscoveryOutcome {
         let res = match self
             .call_models(
@@ -165,6 +168,7 @@ impl ProcessProviderKind {
                 base_url,
                 credential,
                 headers,
+                proxy,
                 DISCOVERY_TIMEOUT,
             )
             .await
@@ -259,6 +263,7 @@ impl ProcessProviderAuthFlow {
     async fn run_login(
         &self,
         req: OAuthLoginRequest,
+        proxy: Option<String>,
         deadline: Instant,
     ) -> Result<OAuthCredential, OAuthError> {
         let use_loopback = if req.loopback {
@@ -290,6 +295,7 @@ impl ProcessProviderAuthFlow {
                     redirect_uri,
                     client_id: req.client_id,
                     login_hint: req.login_hint,
+                    proxy: proxy.clone(),
                 },
                 OAUTH_RPC_TIMEOUT,
             )
@@ -302,36 +308,34 @@ impl ProcessProviderAuthFlow {
             ));
         }
         let authorize_url = self.validate_authorize_url(&start.authorize_url)?;
-        eprintln!("Open {authorize_url}");
-        if req.browser.unwrap_or(start.loopback) {
-            let cmd = if cfg!(target_os = "macos") {
-                "open"
-            } else {
-                "xdg-open"
-            };
-            let s = authorize_url.as_str().to_owned();
-            tokio::spawn(async move {
-                let _ = tokio::process::Command::new(cmd)
-                    .arg(s)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .await;
-            });
-        }
+        let wait = if start.loopback {
+            LoginWait::Callback
+        } else {
+            LoginWait::Paste {
+                prompt: start.manual_code_prompt.clone(),
+            }
+        };
+        let pasted = req
+            .interaction
+            .prompt(
+                LoginPrompt {
+                    url: authorize_url.as_str().to_owned(),
+                    browser_url: None,
+                    verification_code: None,
+                    wait,
+                    open_browser: req.browser.unwrap_or(start.loopback),
+                },
+                deadline,
+            )
+            .await?;
 
         let (code, state) = if start.loopback {
             let l = listener
                 .ok_or_else(|| OAuthError::Protocol("unexpected OAuth loopback callback".into()))?;
             accept_loopback_callback(l, loopback_path, &start.state).await?
         } else {
-            if let Some(prompt) = &start.manual_code_prompt {
-                eprintln!("{prompt}");
-            }
-            eprint!("Paste code#state or the full callback URL: ");
-            let _ = io::stderr().flush();
-            let input = std::fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
-            let raw = read_manual_oauth_line(input, deadline).await?;
+            let raw = pasted
+                .ok_or_else(|| OAuthError::Protocol("no authorization code was pasted".into()))?;
             parse_manual_oauth_code(&raw, &start.state)?
         };
 
@@ -343,6 +347,7 @@ impl ProcessProviderAuthFlow {
                     flow_id: start.flow_id,
                     code,
                     state: Some(state),
+                    proxy,
                 },
                 OAUTH_RPC_TIMEOUT,
             )
@@ -440,56 +445,6 @@ async fn accept_loopback_callback(
     }
 }
 
-async fn read_manual_oauth_line(
-    mut input: std::fs::File,
-    deadline: Instant,
-) -> Result<String, OAuthError> {
-    tokio::task::spawn_blocking(move || {
-        let mut line = Vec::new();
-        let mut byte = [0];
-        let mut fd = libc::pollfd {
-            fd: input.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(OAuthError::Timeout("process OAuth login".into()));
-            }
-            let timeout_ms = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
-            // Poll before each read, including when a pipe supplies only part of a line.
-            // The owned file keeps the descriptor valid for the whole poll.
-            let ready = unsafe { libc::poll(&mut fd, 1, timeout_ms) };
-            if ready == 0 {
-                continue;
-            }
-            if ready < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err.into());
-            }
-            match input.read(&mut byte) {
-                Ok(0) => break,
-                Ok(_) if byte[0] == b'\n' => break,
-                Ok(_) => line.push(byte[0]),
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                    ) => {}
-                Err(err) => return Err(err.into()),
-            }
-        }
-        String::from_utf8(line)
-            .map_err(|_| OAuthError::Protocol("authorization input must be UTF-8".into()))
-    })
-    .await
-    .map_err(|e| OAuthError::Protocol(format!("failed reading authorization code: {e}")))?
-}
-
 fn parse_manual_oauth_code(
     raw: &str,
     expected_state: &str,
@@ -544,6 +499,10 @@ impl ProviderAuthFlow for ProcessProviderAuthFlow {
         self.info.supports_loopback
     }
 
+    fn requires_loopback(&self) -> bool {
+        self.info.supports_loopback && !self.info.supports_manual_code
+    }
+
     fn supports_revoke(&self) -> bool {
         self.info.supports_revoke
     }
@@ -551,7 +510,7 @@ impl ProviderAuthFlow for ProcessProviderAuthFlow {
     fn revoke<'a>(
         &'a self,
         cred: &'a OAuthCredential,
-        _http: Arc<dyn OAuthHttpClient>,
+        http: Arc<dyn OAuthHttpClient>,
     ) -> BoxFuture<'a, Result<(), OAuthError>> {
         Box::pin(async move {
             if !self.info.supports_revoke || cred.oauth_type != self.info.oauth_type {
@@ -566,6 +525,7 @@ impl ProviderAuthFlow for ProcessProviderAuthFlow {
                         oauth_type: self.info.oauth_type.clone(),
                         refresh_token: cred.refresh_token.clone(),
                         client_id: cred.client_id.clone(),
+                        proxy: http.proxy().map(str::to_owned),
                     },
                     OAUTH_RPC_TIMEOUT,
                 )
@@ -584,11 +544,12 @@ impl ProviderAuthFlow for ProcessProviderAuthFlow {
     fn login<'a>(
         &'a self,
         request: OAuthLoginRequest,
-        _http: Arc<dyn OAuthHttpClient>,
+        http: Arc<dyn OAuthHttpClient>,
     ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
         Box::pin(async move {
             let deadline = Instant::now() + request.timeout;
-            timeout_at(deadline.into(), self.run_login(request, deadline))
+            let proxy = http.proxy().map(str::to_owned);
+            timeout_at(deadline.into(), self.run_login(request, proxy, deadline))
                 .await
                 .map_err(|_| OAuthError::Timeout("process OAuth login".into()))?
         })
@@ -597,7 +558,7 @@ impl ProviderAuthFlow for ProcessProviderAuthFlow {
     fn refresh<'a>(
         &'a self,
         credential: &'a OAuthCredential,
-        _http: Arc<dyn OAuthHttpClient>,
+        http: Arc<dyn OAuthHttpClient>,
     ) -> BoxFuture<'a, Result<OAuthCredential, OAuthError>> {
         Box::pin(async move {
             if credential.oauth_type != self.info.oauth_type {
@@ -612,6 +573,7 @@ impl ProviderAuthFlow for ProcessProviderAuthFlow {
                         oauth_type: self.info.oauth_type.clone(),
                         refresh_token: credential.refresh_token.clone(),
                         client_id: credential.client_id.clone(),
+                        proxy: http.proxy().map(str::to_owned),
                     },
                     OAUTH_RPC_TIMEOUT,
                 )
@@ -753,6 +715,7 @@ pub struct ProcessProvider {
     response_header_timeout: Duration,
     stream_idle_timeout: Duration,
     retry: RetryConfig,
+    proxy: Option<String>,
     models: HashMap<String, ProcessRouteModel>,
     has_reasoning_variants: bool,
     prompt_caching: bool,
@@ -793,6 +756,7 @@ impl ProcessProvider {
             response_header_timeout: DEFAULT_STREAM_START_TIMEOUT,
             stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
             retry: RetryConfig::default(),
+            proxy: None,
             models: models
                 .into_iter()
                 .map(|m| {
@@ -844,6 +808,14 @@ impl ProcessProvider {
     #[must_use]
     pub fn with_retry(mut self, v: RetryConfig) -> Self {
         self.retry = v.normalized();
+        self
+    }
+
+    /// Tells the bundle process to send this route's requests through an
+    /// `http(s)://` proxy (the process does its own HTTP).
+    #[must_use]
+    pub fn with_proxy(mut self, proxy: Option<String>) -> Self {
+        self.proxy = proxy;
         self
     }
 
@@ -1107,6 +1079,7 @@ impl ProcessProvider {
                 prompt_cache,
                 headers: merged_headers,
                 compat: compat_json.clone(),
+                proxy: self.proxy.clone(),
             };
 
             let start_result = self

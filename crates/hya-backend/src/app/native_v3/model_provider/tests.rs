@@ -13,6 +13,7 @@ use futures::StreamExt;
 use hya_native_v3_wire::domain::{FinishReason, Message, ModelRef, Part, PartId};
 use serde_json::{Value, json};
 
+use super::super::tests::native_library;
 use super::*;
 use crate::app::provider_kinds::ProviderKinds;
 
@@ -46,13 +47,8 @@ runtime:
   capabilities: [providers, rewriters, tools, services]
 "#;
         let tmp = tempfile::tempdir().unwrap();
-        let out = tmp.path().join("stripped_provider_peer.so");
-        let stripped = std::process::Command::new("strip")
-            .args(["--strip-unneeded", "-o"])
-            .arg(&out)
-            .arg(&path)
-            .status()
-            .is_ok_and(|s| s.success());
+        let out = tmp.path().join(path.file_name().unwrap());
+        let stripped = native_library::strip(&path, &out).is_ok();
         let lib_bytes = std::fs::read(if stripped { &out } else { &path }).unwrap();
         crate::bundle::prepare::prepare_package(BundleSource::new(
             "test-provider-peer",
@@ -258,6 +254,7 @@ async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() {
     let kinds = kinds();
     let flow = kinds.auth_flow("fixture-oauth").unwrap();
     assert!(flow.supports_loopback());
+    assert!(flow.requires_loopback());
     let host_id = root.path().join("data/oauth-host-id");
     let http = Arc::new(OAuthHttp {
         host_id: host_id.clone(),
@@ -269,6 +266,7 @@ async fn oauth_control_resolves_scoped_tokens_and_returns_host_credential() {
         loopback: false,
         browser: Some(false),
         timeout: Duration::from_secs(5),
+        interaction: std::sync::Arc::new(crate::provider::login::TerminalLoginInteraction),
     };
     let cred: OAuthCredential = flow.login(req, http.clone()).await.unwrap();
     assert_eq!(cred.access_token, ACCESS_JWT);

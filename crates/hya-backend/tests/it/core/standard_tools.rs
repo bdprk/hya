@@ -1282,18 +1282,18 @@ async fn bash_budgeted_completion_follows_shell_exit() {
         libc::kill(pid, libc::SIGKILL);
     }
     assert_eq!(result["exit_code"], 7);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     assert!(
         result["output"]
             .as_str()
             .unwrap()
             .starts_with("[exit code: 7]\n[Foreground Bash left processes running.")
     );
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     assert_eq!(result["output"], "[exit code: 7]");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn bash_budget_cap_stops_a_descendant_that_closed_its_fds() {
     use std::time::{Duration, Instant};
 
@@ -1349,6 +1349,33 @@ async fn bash_budget_cap_stops_a_descendant_that_closed_its_fds() {
             .unwrap()
             .contains("killed its process group")
     );
+    #[cfg(target_os = "macos")]
+    {
+        // kill(pid, 0) still succeeds for zombies awaiting reaping by
+        // launchd. As on Linux, require that no live child remains.
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        let size = size_of::<libc::proc_bsdinfo>() as i32;
+        // SAFETY: read the record only if the kernel filled it completely.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid as i32,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if n == 0 {
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        } else {
+            assert_eq!(n, size);
+            assert_eq!(unsafe { info.assume_init() }.pbi_status, libc::SZOMB);
+        }
+    }
+    #[cfg(target_os = "linux")]
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => assert_eq!(
             stat.rsplit_once(')').unwrap().1.split_whitespace().next(),
@@ -1846,7 +1873,7 @@ async fn standard_tools_suite_4() {
 #[tokio::test]
 async fn standard_tools_suite_5() {
     bash_budgeted_completion_follows_shell_exit().await;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     bash_budget_cap_stops_a_descendant_that_closed_its_fds().await;
     bash_spill_preserves_all_bytes_and_reports_the_head_and_tail().await;
     bash_stops_at_the_capture_cap_and_prunes_old_spills().await;

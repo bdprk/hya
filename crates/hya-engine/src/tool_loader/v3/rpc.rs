@@ -371,6 +371,11 @@ impl Incoming {
         Ok((stage, active))
     }
 
+    #[cfg(test)]
+    pub(super) fn set_test_scope(&self, scope: super::control::Scope) {
+        lock(&self.endpoint.controls.scopes).insert(self.options.context_token, scope);
+    }
+
     pub(super) fn tool_scope(&self) -> Result<Arc<super::exports::ToolScope>, CallError> {
         lock(&self.endpoint.controls.scopes)
             .get(&self.options.context_token)

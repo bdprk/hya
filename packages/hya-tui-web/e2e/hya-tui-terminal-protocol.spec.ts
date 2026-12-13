@@ -82,7 +82,11 @@ test.describe("OSC 52 clipboard, OSC 9 notifications, and OSC 0 title", () => {
     await prompt(term, "run command", { blur: true })
     await expect.poll(() => osc9Payloads(term), { timeout: 20_000, intervals: pollIntervals }).toEqual(["Permission needed: bash echo notified"])
     await expect.poll(() => lastTitle(term), { timeout: 20_000, intervals: pollIntervals }).toMatch(/^\? /)
-    await term.focus(true); await answerPrompt(term, "1")
+    await term.focus(true)
+    // The prompt arms on focus receipt. Wait for a post-focus frame before answering.
+    await term.press("ArrowDown")
+    await term.waitForText("▸ 2  Allow for this turn")
+    await answerPrompt(term, "1")
     await term.waitForText("Ran notified.", 20_000)
   })
 })

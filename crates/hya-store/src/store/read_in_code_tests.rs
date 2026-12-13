@@ -480,6 +480,7 @@ fn changed(session: SessionId, paths: &[(&str, bool)]) -> Event {
                     }
                 },
                 observed: false,
+                pinned: false,
             })
             .collect(),
     }
@@ -959,6 +960,7 @@ async fn read_in_code_project_changes() {
                                     path: format!("/bench/{index}/{event}"),
                                     before: hya_native_v3_wire::domain::revert::FileState::Absent,
                                     observed: false,
+                                    pinned: false,
                                 }],
                             },
                         ));

@@ -154,6 +154,7 @@ cli_structs! {
         #[arg(long, value_name = "KIND")] protocol: Option<String>,
         #[arg(long, value_name = "KEY", conflicts_with = "api_key_stdin")] api_key: Option<String>,
         #[arg(long = "api-key-stdin", conflicts_with = "api_key")] api_key_stdin: bool, #[arg(short = 'y', long)] yes: bool,
+        #[arg(long, value_name = "URL")] proxy: Option<String>,
     }
     ReleaseInstallArgs [Args, Clone, Debug, Default] {
         #[arg(long, value_name = "VERSION")] version: Option<String>,

@@ -469,6 +469,7 @@ export type FileChange = {
   readonly path: string
   readonly before: FileState
   readonly observed?: boolean
+  readonly pinned?: boolean
 }
 
 export type FileRestore = {
@@ -477,6 +478,7 @@ export type FileRestore = {
   readonly saved: FileState
   readonly observed?: boolean
   readonly error?: string | null
+  readonly pinned?: boolean
 }
 
 export type FileStamp = {
@@ -754,6 +756,9 @@ export type ProviderDiscoveredModelWire = {
   readonly cost?: ProviderModelCostWire | null
 }
 
+export type ProviderEndpointWire = ("required") |
+("none")
+
 export type ProviderKindInfo = {
   readonly kind: string
   readonly aliases?: ReadonlyArray<string>
@@ -765,6 +770,7 @@ export type ProviderKindInfo = {
   readonly reasoning_variant_labels?: ReadonlyArray<string>
   readonly supports_subscription_auth?: boolean
   readonly oauth?: ProviderOAuthInfo | null
+  readonly endpoint?: ProviderEndpointWire
 }
 
 export type ProviderModelCostWire = {
@@ -786,6 +792,7 @@ export type ProviderModelsParams = {
   readonly base_url: string
   readonly credential: ProviderCredentialWire | null
   readonly headers?: Readonly<Record<string, string>>
+  readonly proxy?: string | null
 }
 
 export type ProviderModelsResult = {
@@ -820,6 +827,7 @@ export type ProviderOAuthExchangeParams = {
   readonly flow_id: string
   readonly code: string
   readonly state?: string | null
+  readonly proxy?: string | null
 }
 
 export type ProviderOAuthInfo = {
@@ -837,6 +845,7 @@ export type ProviderOAuthRefreshParams = {
   readonly oauth_type: string
   readonly refresh_token: string
   readonly client_id?: string | null
+  readonly proxy?: string | null
 }
 
 export type ProviderOAuthResult = {
@@ -848,6 +857,7 @@ export type ProviderOAuthRevokeParams = {
   readonly oauth_type: string
   readonly refresh_token: string
   readonly client_id?: string | null
+  readonly proxy?: string | null
 }
 
 export type ProviderOAuthRevokeResult = {
@@ -861,6 +871,7 @@ export type ProviderOAuthStartParams = {
   readonly redirect_uri?: string | null
   readonly client_id?: string | null
   readonly login_hint?: string | null
+  readonly proxy?: string | null
 }
 
 export type ProviderOAuthStartResult = {
@@ -905,6 +916,7 @@ export type ProviderStreamStartParams = {
   readonly prompt_cache: boolean
   readonly headers?: Readonly<Record<string, string>>
   readonly compat?: unknown
+  readonly proxy?: string | null
 }
 
 export type ProviderStreamStartResult = {
@@ -1255,11 +1267,11 @@ export function isEventSeq(value: unknown): value is EventSeq {
 }
 
 export function isFileChange(value: unknown): value is FileChange {
-  return isRecord(value) && ("path" in value && typeof value["path"] === "string") && ("before" in value && isFileState(value["before"])) && (value["observed"] === undefined || typeof value["observed"] === "boolean")
+  return isRecord(value) && ("path" in value && typeof value["path"] === "string") && ("before" in value && isFileState(value["before"])) && (value["observed"] === undefined || typeof value["observed"] === "boolean") && (value["pinned"] === undefined || typeof value["pinned"] === "boolean")
 }
 
 export function isFileRestore(value: unknown): value is FileRestore {
-  return isRecord(value) && ("path" in value && typeof value["path"] === "string") && ("restored" in value && isFileState(value["restored"])) && ("saved" in value && isFileState(value["saved"])) && (value["observed"] === undefined || typeof value["observed"] === "boolean") && (value["error"] === undefined || (value["error"] === null || typeof value["error"] === "string"))
+  return isRecord(value) && ("path" in value && typeof value["path"] === "string") && ("restored" in value && isFileState(value["restored"])) && ("saved" in value && isFileState(value["saved"])) && (value["observed"] === undefined || typeof value["observed"] === "boolean") && (value["error"] === undefined || (value["error"] === null || typeof value["error"] === "string")) && (value["pinned"] === undefined || typeof value["pinned"] === "boolean")
 }
 
 export function isFileStamp(value: unknown): value is FileStamp {
@@ -1460,8 +1472,13 @@ export function isProviderDiscoveredModelWire(value: unknown): value is Provider
   return isRecord(value) && ("id" in value && typeof value["id"] === "string") && (value["display_name"] === undefined || (value["display_name"] === null || typeof value["display_name"] === "string")) && (value["reasoning_default"] === undefined || (value["reasoning_default"] === null || typeof value["reasoning_default"] === "string")) && (value["reasoning_variants"] === undefined || (Array.isArray(value["reasoning_variants"]) && value["reasoning_variants"].every((item: unknown) => typeof item === "string"))) && (value["context_limit"] === undefined || (value["context_limit"] === null || (typeof value["context_limit"] === "number" && Number.isInteger(value["context_limit"]) && value["context_limit"] >= 0))) && (value["output_limit"] === undefined || (value["output_limit"] === null || (typeof value["output_limit"] === "number" && Number.isInteger(value["output_limit"]) && value["output_limit"] >= 0))) && (value["tools"] === undefined || (value["tools"] === null || typeof value["tools"] === "boolean")) && (value["image_input"] === undefined || (value["image_input"] === null || typeof value["image_input"] === "boolean")) && (value["cost"] === undefined || (value["cost"] === null || isProviderModelCostWire(value["cost"])))
 }
 
+export function isProviderEndpointWire(value: unknown): value is ProviderEndpointWire {
+  return (value === "required") ||
+    (value === "none")
+}
+
 export function isProviderKindInfo(value: unknown): value is ProviderKindInfo {
-  return isRecord(value) && ("kind" in value && typeof value["kind"] === "string") && (value["aliases"] === undefined || (Array.isArray(value["aliases"]) && value["aliases"].every((item: unknown) => typeof item === "string"))) && ("description" in value && typeof value["description"] === "string") && (value["min_output_tokens"] === undefined || (typeof value["min_output_tokens"] === "number" && Number.isInteger(value["min_output_tokens"]) && value["min_output_tokens"] >= 0)) && (value["prompt_cache"] === undefined || typeof value["prompt_cache"] === "boolean") && (value["tool_images"] === undefined || typeof value["tool_images"] === "boolean") && (value["reasoning_replay"] === undefined || isReasoningReplayWire(value["reasoning_replay"])) && (value["reasoning_variant_labels"] === undefined || (Array.isArray(value["reasoning_variant_labels"]) && value["reasoning_variant_labels"].every((item: unknown) => typeof item === "string"))) && (value["supports_subscription_auth"] === undefined || typeof value["supports_subscription_auth"] === "boolean") && (value["oauth"] === undefined || (value["oauth"] === null || isProviderOAuthInfo(value["oauth"])))
+  return isRecord(value) && ("kind" in value && typeof value["kind"] === "string") && (value["aliases"] === undefined || (Array.isArray(value["aliases"]) && value["aliases"].every((item: unknown) => typeof item === "string"))) && ("description" in value && typeof value["description"] === "string") && (value["min_output_tokens"] === undefined || (typeof value["min_output_tokens"] === "number" && Number.isInteger(value["min_output_tokens"]) && value["min_output_tokens"] >= 0)) && (value["prompt_cache"] === undefined || typeof value["prompt_cache"] === "boolean") && (value["tool_images"] === undefined || typeof value["tool_images"] === "boolean") && (value["reasoning_replay"] === undefined || isReasoningReplayWire(value["reasoning_replay"])) && (value["reasoning_variant_labels"] === undefined || (Array.isArray(value["reasoning_variant_labels"]) && value["reasoning_variant_labels"].every((item: unknown) => typeof item === "string"))) && (value["supports_subscription_auth"] === undefined || typeof value["supports_subscription_auth"] === "boolean") && (value["oauth"] === undefined || (value["oauth"] === null || isProviderOAuthInfo(value["oauth"]))) && (value["endpoint"] === undefined || isProviderEndpointWire(value["endpoint"]))
 }
 
 export function isProviderModelCostWire(value: unknown): value is ProviderModelCostWire {
@@ -1473,7 +1490,7 @@ export function isProviderModelsErrorWire(value: unknown): value is ProviderMode
 }
 
 export function isProviderModelsParams(value: unknown): value is ProviderModelsParams {
-  return isRecord(value) && ("kind" in value && typeof value["kind"] === "string") && ("provider_id" in value && typeof value["provider_id"] === "string") && ("base_url" in value && typeof value["base_url"] === "string") && ("credential" in value && (value["credential"] === null || isProviderCredentialWire(value["credential"]))) && (value["headers"] === undefined || (isRecord(value["headers"]) && Object.entries(value["headers"]).every(([key, item]) => typeof key === "string" && typeof item === "string")))
+  return isRecord(value) && ("kind" in value && typeof value["kind"] === "string") && ("provider_id" in value && typeof value["provider_id"] === "string") && ("base_url" in value && typeof value["base_url"] === "string") && ("credential" in value && (value["credential"] === null || isProviderCredentialWire(value["credential"]))) && (value["headers"] === undefined || (isRecord(value["headers"]) && Object.entries(value["headers"]).every(([key, item]) => typeof key === "string" && typeof item === "string"))) && (value["proxy"] === undefined || (value["proxy"] === null || typeof value["proxy"] === "string"))
 }
 
 export function isProviderModelsResult(value: unknown): value is ProviderModelsResult {
@@ -1497,7 +1514,7 @@ export function isProviderOAuthErrorWire(value: unknown): value is ProviderOAuth
 }
 
 export function isProviderOAuthExchangeParams(value: unknown): value is ProviderOAuthExchangeParams {
-  return isRecord(value) && ("oauth_type" in value && typeof value["oauth_type"] === "string") && ("flow_id" in value && typeof value["flow_id"] === "string") && ("code" in value && typeof value["code"] === "string") && (value["state"] === undefined || (value["state"] === null || typeof value["state"] === "string"))
+  return isRecord(value) && ("oauth_type" in value && typeof value["oauth_type"] === "string") && ("flow_id" in value && typeof value["flow_id"] === "string") && ("code" in value && typeof value["code"] === "string") && (value["state"] === undefined || (value["state"] === null || typeof value["state"] === "string")) && (value["proxy"] === undefined || (value["proxy"] === null || typeof value["proxy"] === "string"))
 }
 
 export function isProviderOAuthInfo(value: unknown): value is ProviderOAuthInfo {
@@ -1505,7 +1522,7 @@ export function isProviderOAuthInfo(value: unknown): value is ProviderOAuthInfo 
 }
 
 export function isProviderOAuthRefreshParams(value: unknown): value is ProviderOAuthRefreshParams {
-  return isRecord(value) && ("oauth_type" in value && typeof value["oauth_type"] === "string") && ("refresh_token" in value && typeof value["refresh_token"] === "string") && (value["client_id"] === undefined || (value["client_id"] === null || typeof value["client_id"] === "string"))
+  return isRecord(value) && ("oauth_type" in value && typeof value["oauth_type"] === "string") && ("refresh_token" in value && typeof value["refresh_token"] === "string") && (value["client_id"] === undefined || (value["client_id"] === null || typeof value["client_id"] === "string")) && (value["proxy"] === undefined || (value["proxy"] === null || typeof value["proxy"] === "string"))
 }
 
 export function isProviderOAuthResult(value: unknown): value is ProviderOAuthResult {
@@ -1513,7 +1530,7 @@ export function isProviderOAuthResult(value: unknown): value is ProviderOAuthRes
 }
 
 export function isProviderOAuthRevokeParams(value: unknown): value is ProviderOAuthRevokeParams {
-  return isRecord(value) && ("oauth_type" in value && typeof value["oauth_type"] === "string") && ("refresh_token" in value && typeof value["refresh_token"] === "string") && (value["client_id"] === undefined || (value["client_id"] === null || typeof value["client_id"] === "string"))
+  return isRecord(value) && ("oauth_type" in value && typeof value["oauth_type"] === "string") && ("refresh_token" in value && typeof value["refresh_token"] === "string") && (value["client_id"] === undefined || (value["client_id"] === null || typeof value["client_id"] === "string")) && (value["proxy"] === undefined || (value["proxy"] === null || typeof value["proxy"] === "string"))
 }
 
 export function isProviderOAuthRevokeResult(value: unknown): value is ProviderOAuthRevokeResult {
@@ -1521,7 +1538,7 @@ export function isProviderOAuthRevokeResult(value: unknown): value is ProviderOA
 }
 
 export function isProviderOAuthStartParams(value: unknown): value is ProviderOAuthStartParams {
-  return isRecord(value) && ("oauth_type" in value && typeof value["oauth_type"] === "string") && (value["loopback"] === undefined || typeof value["loopback"] === "boolean") && (value["redirect_uri"] === undefined || (value["redirect_uri"] === null || typeof value["redirect_uri"] === "string")) && (value["client_id"] === undefined || (value["client_id"] === null || typeof value["client_id"] === "string")) && (value["login_hint"] === undefined || (value["login_hint"] === null || typeof value["login_hint"] === "string"))
+  return isRecord(value) && ("oauth_type" in value && typeof value["oauth_type"] === "string") && (value["loopback"] === undefined || typeof value["loopback"] === "boolean") && (value["redirect_uri"] === undefined || (value["redirect_uri"] === null || typeof value["redirect_uri"] === "string")) && (value["client_id"] === undefined || (value["client_id"] === null || typeof value["client_id"] === "string")) && (value["login_hint"] === undefined || (value["login_hint"] === null || typeof value["login_hint"] === "string")) && (value["proxy"] === undefined || (value["proxy"] === null || typeof value["proxy"] === "string"))
 }
 
 export function isProviderOAuthStartResult(value: unknown): value is ProviderOAuthStartResult {
@@ -1541,7 +1558,7 @@ export function isProviderStreamEventParams(value: unknown): value is ProviderSt
 }
 
 export function isProviderStreamStartParams(value: unknown): value is ProviderStreamStartParams {
-  return isRecord(value) && ("stream_id" in value && typeof value["stream_id"] === "string") && ("kind" in value && typeof value["kind"] === "string") && ("provider_id" in value && typeof value["provider_id"] === "string") && ("base_url" in value && typeof value["base_url"] === "string") && ("credential" in value && (value["credential"] === null || isProviderCredentialWire(value["credential"]))) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("model" in value && typeof value["model"] === "string") && (value["system"] === undefined || (value["system"] === null || typeof value["system"] === "string")) && ("messages" in value && (Array.isArray(value["messages"]) && value["messages"].every((item: unknown) => isMessage(item)))) && ("tools" in value && (Array.isArray(value["tools"]) && value["tools"].every((item: unknown) => isToolSchema(item)))) && (value["temperature"] === undefined || (value["temperature"] === null || (typeof value["temperature"] === "number" && Number.isFinite(value["temperature"])))) && (value["max_output_tokens"] === undefined || (value["max_output_tokens"] === null || (typeof value["max_output_tokens"] === "number" && Number.isInteger(value["max_output_tokens"]) && value["max_output_tokens"] >= 0))) && (value["output_limit"] === undefined || (value["output_limit"] === null || (typeof value["output_limit"] === "number" && Number.isInteger(value["output_limit"]) && value["output_limit"] >= 0))) && (value["reasoning_effort"] === undefined || (value["reasoning_effort"] === null || typeof value["reasoning_effort"] === "string")) && ("images" in value && typeof value["images"] === "boolean") && ("prompt_cache" in value && typeof value["prompt_cache"] === "boolean") && (value["headers"] === undefined || (isRecord(value["headers"]) && Object.entries(value["headers"]).every(([key, item]) => typeof key === "string" && typeof item === "string"))) && (value["compat"] === undefined || true)
+  return isRecord(value) && ("stream_id" in value && typeof value["stream_id"] === "string") && ("kind" in value && typeof value["kind"] === "string") && ("provider_id" in value && typeof value["provider_id"] === "string") && ("base_url" in value && typeof value["base_url"] === "string") && ("credential" in value && (value["credential"] === null || isProviderCredentialWire(value["credential"]))) && ("session" in value && isSessionId(value["session"])) && ("message" in value && isMessageId(value["message"])) && ("model" in value && typeof value["model"] === "string") && (value["system"] === undefined || (value["system"] === null || typeof value["system"] === "string")) && ("messages" in value && (Array.isArray(value["messages"]) && value["messages"].every((item: unknown) => isMessage(item)))) && ("tools" in value && (Array.isArray(value["tools"]) && value["tools"].every((item: unknown) => isToolSchema(item)))) && (value["temperature"] === undefined || (value["temperature"] === null || (typeof value["temperature"] === "number" && Number.isFinite(value["temperature"])))) && (value["max_output_tokens"] === undefined || (value["max_output_tokens"] === null || (typeof value["max_output_tokens"] === "number" && Number.isInteger(value["max_output_tokens"]) && value["max_output_tokens"] >= 0))) && (value["output_limit"] === undefined || (value["output_limit"] === null || (typeof value["output_limit"] === "number" && Number.isInteger(value["output_limit"]) && value["output_limit"] >= 0))) && (value["reasoning_effort"] === undefined || (value["reasoning_effort"] === null || typeof value["reasoning_effort"] === "string")) && ("images" in value && typeof value["images"] === "boolean") && ("prompt_cache" in value && typeof value["prompt_cache"] === "boolean") && (value["headers"] === undefined || (isRecord(value["headers"]) && Object.entries(value["headers"]).every(([key, item]) => typeof key === "string" && typeof item === "string"))) && (value["compat"] === undefined || true) && (value["proxy"] === undefined || (value["proxy"] === null || typeof value["proxy"] === "string"))
 }
 
 export function isProviderStreamStartResult(value: unknown): value is ProviderStreamStartResult {

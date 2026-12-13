@@ -35,7 +35,7 @@ All user configuration files default to `~/.config/hya/` (or `$XDG_CONFIG_HOME/h
 6. Environment variables (`$HYA_MODEL`, `$HYA_BUILTIN_BUNDLES`, `$HYA_TOKEN_ACCOUNTING`, etc.)
 7. CLI flags (`--model`, `--bare`, `--bundles`, `--yolo`, `--profile`)
 
-Tables merge recursively; scalars and arrays replace values from lower layers. Inspect the merged result and per-key provenance anytime with `hya config show --effective`.
+Tables merge recursively; scalars and arrays replace values from lower layers. Inspect the merged result and per-key provenance anytime with `hya config show --effective`. Settings UIs edit the user's `config.toml` and `permissions.toml` through the `Settings` endpoints (`/v2/settings`; see [Protocol & SDK](../developers/protocol-and-sdk.md#settings-endpoints-settings)).
 
 ---
 
@@ -352,10 +352,11 @@ When `<id>` matches a preset below, `kind`, `base_url`, and environment variable
 | `catalog.refresh_ttl_hours` | `u64` | `24` | Cache TTL in hours for the models.dev and LiteLLM catalogs. |
 | `catalog.discover_local` | `bool` | `true` | Probe local Ollama and LM Studio endpoints automatically. |
 | `providers.<id>.kind` | `string` | Preset default | Protocol codec (`anthropic`, `openai`, `google`, `grok`, etc.). Required for custom provider IDs. |
-| `providers.<id>.base_url` | `string` | Preset default | Upstream API base URL. Required for custom provider IDs. |
+| `providers.<id>.base_url` | `string` | Preset default | Upstream API base URL. Required for custom provider IDs, unless `kind` is a bundle's process provider that declares `endpoint: "none"` (it reaches its service on its own, such as through a local CLI). |
 | `providers.<id>.api_key` | `string` | — | Literal key, `{env:VAR}`, or `{file:path}` (`auth.json` takes priority). |
 | `providers.<id>.enabled` | `bool` | `true` | Enable or disable this provider route. |
 | `providers.<id>.headers` | `map<string, string>` | `{}` | Extra HTTP headers sent on requests to this provider. |
+| `providers.<id>.proxy` | `string` | — | `http://` or `https://` proxy for every request made for this provider (inference, model discovery, sign-in and token refresh). Overrides `HTTPS_PROXY` / `HTTP_PROXY` and `NO_PROXY`; SOCKS is not supported. Credentials in the URL (`http://user:pass@host:port`) are sent to the proxy and shown redacted by the API. |
 | `providers.<id>.include` / `exclude` | `string[]` | `[]` | Glob filters (`*`, `?`) applied to discovered model IDs. |
 | `providers.<id>.prompt_cache` | `bool` | Kind default | Override route-level prompt caching. |
 | `providers.<id>.retry` | `ProviderRetryFile` | Inherits `[provider_retry]` | Per-provider `max_attempts`, `backoff_base_ms`, `backoff_max_ms`. |

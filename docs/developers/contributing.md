@@ -169,6 +169,23 @@ cargo tree --workspace -i <crate> --depth 1 -e normal,dev --prefix none
 | **`proto/hya/v2`, `proto/hya/native/v3`, `proto/hya/relay/v1`, or plugin wire** | `cargo run -p xtask -- gen-api`, `gen-native` + `check-native`, `gen-relay`, or `gen-plugin` |
 | **Documentation & `public/schema/v3` samples** | `cargo test -p hya-backend --test it config_schema` (validates every ```` ```toml ```` block in `docs/`), `npm --prefix docs/site run check`, and `node docs/site/scripts/ci-check.mjs` (verifies Astro build, zero broken links, and sidebar wiring in `docs/site/astro.config.mjs`) |
 
+### Linux and macOS performance checks
+
+Use the same Rust profile, concurrency, file descriptor limit and workload on
+both hosts. Run the following from the repository root on an otherwise idle machine.
+
+```sh
+cargo test -p hya-engine --lib workspace_idle_and_single_edit_cost -- --nocapture
+cargo build -p hya-backend --bin hya -p hya-e2e --example bench_e2e_server
+target/debug/examples/bench_e2e_server --hya-bin "$PWD/target/debug/hya" --profile bash --duration-secs 10 --json
+```
+
+The watcher test reports the initial inventory, idle reconciliation and one edit
+for 1,024 files. Compare Bash completions per second including drain time across
+several runs. The server benchmark samples open descriptors every 50 ms.
+Linux reports its RSS high-water mark. macOS reports the largest sampled RSS,
+so brief peaks between samples can be missed.
+
 To preview the documentation site locally with hot reload, run `cd docs/site && npm ci && npm run dev -- --port 4321`.
 
 ---
