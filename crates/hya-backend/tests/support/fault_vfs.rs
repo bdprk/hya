@@ -837,7 +837,8 @@ fn create_private_case_dir(dir_name: &str) -> PathBuf {
     }
     let fallback = std::env::temp_dir().join(dir_name);
     builder.create(&fallback).unwrap();
-    fallback
+    // SQLite registers the physical path, including on macOS where /var is a symlink.
+    fallback.canonicalize().unwrap()
 }
 
 struct FaultCase {

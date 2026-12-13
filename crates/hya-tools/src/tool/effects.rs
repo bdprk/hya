@@ -36,7 +36,21 @@ impl PathResource {
     pub fn path(&self) -> &Path {
         &self.path
     }
+    #[must_use]
+    pub fn exists(&self) -> bool {
+        self.inode.is_some()
+    }
 }
+/// What a recorded file open tells the scheduler and the undo capture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriteTracking {
+    Untracked,
+    /// Track actual writes, including overwrites that may reproduce the original bytes.
+    Opened,
+    /// Each recorded path represents a change even alongside an unscoped process.
+    Changed,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ToolCallEffects {
     pub effect_class: EffectClass,
@@ -44,6 +58,7 @@ pub struct ToolCallEffects {
     pub write_set: BTreeSet<ResourceKey>,
     pub exclusivity: Exclusivity,
     pub barrier: bool,
+    pub write_tracking: WriteTracking,
 }
 enum BatchRole {
     Read,
@@ -124,6 +139,7 @@ impl ToolCallEffects {
                 exclusivity
             },
             barrier,
+            write_tracking: WriteTracking::Untracked,
         }
     }
     pub fn read_only() -> Self {
@@ -154,10 +170,25 @@ impl ToolCallEffects {
         let (Some(earlier), Some(later)) = (earlier, later) else {
             return true;
         };
+        // When a process names no targets, a before/after diff alone cannot
+        // distinguish its writes from a tool that left the contents unchanged.
+        let ambiguous = |process: &Self, other: &Self| {
+            process.effect_class == EffectClass::ProcessExec
+                && process.read_set.is_empty()
+                && process.write_set.is_empty()
+                && other.write_tracking != WriteTracking::Changed
+                && other
+                    .write_set
+                    .iter()
+                    .any(|key| matches!(key, ResourceKey::Path(_)))
+        };
+        if ambiguous(earlier, later) || ambiguous(later, earlier) {
+            return true;
+        }
         match (earlier.batch_role(), later.batch_role()) {
-            (Serial, _) | (_, Serial) | (Exec, Read | Write) | (Write, Exec) => true,
-            (Read | Exec, Exec) | (Read, Read) => false,
-            (Write, Write) => earlier.resource_conflicts_with(later),
+            (Serial, _) | (_, Serial) => true,
+            (Read, Read) => false,
+            (Exec, _) | (_, Exec) | (Write, Write) => earlier.resource_conflicts_with(later),
             (Read, Write) => earlier.read_may_conflict(later),
             (Write, Read) => later.read_may_conflict(earlier),
         }
@@ -194,7 +225,7 @@ impl ToolCallEffects {
     }
     pub fn from_selector(sel: &EffectSelector, input: &Value, wd: &Path) -> Self {
         let excl = match (sel.exclusivity, sel.effect_class) {
-            (Some(Exclusivity::Exclusive), _) => Exclusivity::Exclusive,
+            (Some(exclusivity), _) => exclusivity,
             (_, EffectClass::ReadOnly) if sel.write_set.is_empty() => Exclusivity::Concurrent,
             (_, EffectClass::WorkspaceWrite) if !sel.write_set.is_empty() => {
                 Exclusivity::Concurrent
@@ -299,16 +330,25 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn batch_dependencies_follow_read_write_exec_order() {
+    fn batch_dependencies_follow_declared_targets() {
         let wd = Path::new(".");
         let read = ToolCallEffects::read_only().with_path(wd, Some("a"), true, false);
-        let write = ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
+        let mut write = ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
             .with_path(wd, Some("a"), true, true);
         let exec = bash_effects(&json!({"command": "echo hi > a"}), wd);
+        assert!(ToolCallEffects::waits_for_earlier(
+            Some(&write),
+            Some(&exec)
+        ));
+        assert!(ToolCallEffects::waits_for_earlier(
+            Some(&exec),
+            Some(&write)
+        ));
+        write.write_tracking = WriteTracking::Changed;
         for (earlier, expected) in [
             (&read, [false, true, false]),
-            (&write, [true, true, true]),
-            (&exec, [true, true, false]),
+            (&write, [true, true, false]),
+            (&exec, [false, false, false]),
         ] {
             assert_eq!(
                 [&read, &write, &exec].map(|later| {
@@ -318,8 +358,32 @@ mod tests {
                 "earlier: {earlier:?}",
             );
         }
+        let declared = ToolCallEffects::from_selector(
+            &EffectSelector {
+                effect_class: EffectClass::ProcessExec,
+                exclusivity: Some(Exclusivity::Concurrent),
+                read_set: vec![],
+                write_set: vec!["/out".into()],
+            },
+            &json!({"out":"a"}),
+            wd,
+        );
+        for same in [&read, &write, &declared] {
+            assert!(ToolCallEffects::waits_for_earlier(
+                Some(same),
+                Some(&declared)
+            ));
+            assert!(ToolCallEffects::waits_for_earlier(
+                Some(&declared),
+                Some(same)
+            ));
+        }
         let other = ToolCallEffects::new(EffectClass::WorkspaceWrite, Exclusivity::Concurrent)
             .with_path(wd, Some("b"), true, true);
+        assert!(!ToolCallEffects::waits_for_earlier(
+            Some(&declared),
+            Some(&other)
+        ));
         assert!(!ToolCallEffects::waits_for_earlier(
             Some(&write),
             Some(&other)

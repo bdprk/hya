@@ -230,6 +230,7 @@ crate::protojson::impl_de_msg!(
         (base_url, "baseUrl" | "base_url", plain),
         (key_source, "keySource" | "key_source", plain),
         (model_count, "modelCount" | "model_count", num),
+        (proxy, "proxy", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -277,6 +278,7 @@ crate::protojson::impl_de_msg!(
         (kind, "kind", plain),
         (base_url, "baseUrl" | "base_url", plain),
         (api_key, "apiKey" | "api_key", opt_plain),
+        (proxy, "proxy", opt_plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -406,6 +408,117 @@ crate::protojson::impl_de_msg!(
     fields: [
         (bundle_id, "bundleId" | "bundle_id", plain),
         (refresh, "refresh", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    InstallRegistryBundleRequest,
+    fields: [
+        (directory, "directory", plain),
+        (bundle, "bundle", plain),
+        (registry, "registry", plain),
+        (overwrite, "overwrite", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    UpdateBundlesRequest,
+    fields: [
+        (directory, "directory", plain),
+        (bundles, "bundles", plain),
+        (registry, "registry", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    BundlesUpdate,
+    fields: [
+        (bundle_ids, "bundleIds" | "bundle_ids", plain),
+        (refresh, "refresh", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    ListBundleRegistriesRequest,
+    fields: [
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    ListBundleRegistriesResponse,
+    fields: [
+        (registries, "registries", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    BundleRegistryInfo,
+    fields: [
+        (name, "name", plain),
+        (url, "url", plain),
+        (official, "official", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    AddBundleRegistryRequest,
+    fields: [
+        (name, "name", plain),
+        (url, "url", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    RemoveBundleRegistryRequest,
+    fields: [
+        (name, "name", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    RemoveBundleRegistryResponse,
+    fields: [
+        (registries, "registries", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    SearchRegistryBundlesRequest,
+    fields: [
+        (query, "query", plain),
+        (registry, "registry", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    SearchRegistryBundlesResponse,
+    fields: [
+        (bundles, "bundles", plain),
+        (errors, "errors", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    RegistryBundle,
+    fields: [
+        (id, "id", plain),
+        (summary, "summary", plain),
+        (latest_version, "latestVersion" | "latest_version", plain),
+        (runtime_kind, "runtimeKind" | "runtime_kind", plain),
+        (trust_tier, "trustTier" | "trust_tier", plain),
+        (capabilities, "capabilities", plain),
+        (tags, "tags", plain),
+        (supported_targets, "supportedTargets" | "supported_targets", plain),
+        (registry, "registry", plain),
+        (installed_version, "installedVersion" | "installed_version", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    BundleRegistryError,
+    fields: [
+        (registry, "registry", plain),
+        (message, "message", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -638,6 +751,25 @@ crate::protojson::impl_de_msg!(
 );
 crate::protojson::impl_de_msg!(
     deny_unknown: true,
+    RemoveProviderRequest,
+    fields: [
+        (provider_id, "providerId" | "provider_id", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    RemoveProviderResponse,
+    fields: [
+        (removed, "removed", plain),
+        (references, "references", plain),
+    ]
+);
+crate::protojson::impl_enum!(ProviderTypeAuth, ["PROVIDER_TYPE_AUTH_UNSPECIFIED", "PROVIDER_TYPE_AUTH_API_KEY", "PROVIDER_TYPE_AUTH_NONE", "PROVIDER_TYPE_AUTH_SIGN_IN"]);
+crate::protojson::impl_enum!(FormFieldKind, ["FORM_FIELD_KIND_UNSPECIFIED", "FORM_FIELD_KIND_TEXT", "FORM_FIELD_KIND_SECRET", "FORM_FIELD_KIND_URL", "FORM_FIELD_KIND_CHOICE"]);
+crate::protojson::impl_enum!(ProviderLoginState, ["PROVIDER_LOGIN_STATE_UNSPECIFIED", "PROVIDER_LOGIN_STATE_WORKING", "PROVIDER_LOGIN_STATE_WAITING", "PROVIDER_LOGIN_STATE_SUCCEEDED", "PROVIDER_LOGIN_STATE_FAILED", "PROVIDER_LOGIN_STATE_CANCELLED"]);
+crate::protojson::impl_enum!(ProviderLoginWait, ["PROVIDER_LOGIN_WAIT_UNSPECIFIED", "PROVIDER_LOGIN_WAIT_CALLBACK", "PROVIDER_LOGIN_WAIT_POLL", "PROVIDER_LOGIN_WAIT_ANSWER"]);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
     ListProviderAuthRequest,
     fields: [
     ]
@@ -692,6 +824,124 @@ crate::protojson::impl_de_msg!(
     RemoveProviderAuthResponse,
     fields: [
         (provider, "provider", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    ListProviderTypesRequest,
+    fields: [
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    ListProviderTypesResponse,
+    fields: [
+        (types, "types", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    ProviderType,
+    fields: [
+        (id, "id", plain),
+        (label, "label", plain),
+        (description, "description", plain),
+        (auth, "auth", enum(crate::v2::ProviderTypeAuth)),
+        (kind, "kind", plain),
+        (suggested_provider_id, "suggestedProviderId" | "suggested_provider_id", plain),
+        (oauth_type, "oauthType" | "oauth_type", plain),
+        (supports_loopback, "supportsLoopback" | "supports_loopback", plain),
+        (fields, "fields", plain),
+        (bundle_id, "bundleId" | "bundle_id", plain),
+        (requires_loopback, "requiresLoopback" | "requires_loopback", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    FormField,
+    fields: [
+        (key, "key", plain),
+        (label, "label", plain),
+        (help, "help", plain),
+        (kind, "kind", enum(crate::v2::FormFieldKind)),
+        (required, "required", plain),
+        (default_value, "defaultValue" | "default_value", plain),
+        (placeholder, "placeholder", plain),
+        (choices, "choices", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    StartProviderLoginRequest,
+    fields: [
+        (provider_id, "providerId" | "provider_id", plain),
+        (oauth_type, "oauthType" | "oauth_type", plain),
+        (local, "local", plain),
+        (label, "label", plain),
+        (new_account, "newAccount" | "new_account", plain),
+        (account, "account", opt_num),
+        (base_url, "baseUrl" | "base_url", plain),
+        (proxy, "proxy", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    ProviderLoginStep,
+    fields: [
+        (url, "url", plain),
+        (verification_code, "verificationCode" | "verification_code", plain),
+        (wait, "wait", enum(crate::v2::ProviderLoginWait)),
+        (message, "message", plain),
+        (open_browser, "openBrowser" | "open_browser", plain),
+        (fields, "fields", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    ProviderLoginResult,
+    fields: [
+        (account, "account", num),
+        (endpoint, "endpoint", plain),
+        (models, "models", plain),
+        (provider, "provider", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    ProviderLogin,
+    fields: [
+        (login_id, "loginId" | "login_id", plain),
+        (provider_id, "providerId" | "provider_id", plain),
+        (oauth_type, "oauthType" | "oauth_type", plain),
+        (state, "state", enum(crate::v2::ProviderLoginState)),
+        (step, "step", opt_plain),
+        (error, "error", plain),
+        (result, "result", opt_plain),
+        (revision, "revision", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    GetProviderLoginRequest,
+    fields: [
+        (login_id, "loginId" | "login_id", plain),
+        (after, "after", num),
+        (wait_ms, "waitMs" | "wait_ms", num),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    AnswerProviderLoginRequest,
+    fields: [
+        (login_id, "loginId" | "login_id", plain),
+        (values, "values", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    CancelProviderLoginRequest,
+    fields: [
+        (login_id, "loginId" | "login_id", plain),
     ]
 );
 crate::protojson::impl_de_msg!(
@@ -2643,6 +2893,60 @@ crate::protojson::impl_de_msg!(
     fields: [
         (link, "link", plain),
         (status, "status", opt_plain),
+    ]
+);
+crate::protojson::impl_enum!(SettingsFile, ["SETTINGS_FILE_UNSPECIFIED", "SETTINGS_FILE_CONFIG", "SETTINGS_FILE_PERMISSIONS"]);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    GetSettingsRequest,
+    fields: [
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    SettingsFileState,
+    fields: [
+        (file, "file", enum(crate::v2::SettingsFile)),
+        (path, "path", plain),
+        (exists, "exists", plain),
+        (values, "values", opt_plain),
+        (error, "error", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    SettingsOverride,
+    fields: [
+        (path, "path", plain),
+        (source, "source", plain),
+        (value, "value", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    SettingsState,
+    fields: [
+        (config, "config", opt_plain),
+        (permissions, "permissions", opt_plain),
+        (overrides, "overrides", plain),
+        (profile, "profile", plain),
+        (restart_required, "restartRequired" | "restart_required", plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    SettingsEdit,
+    fields: [
+        (path, "path", plain),
+        (value, "value", opt_plain),
+    ]
+);
+crate::protojson::impl_de_msg!(
+    deny_unknown: true,
+    UpdateSettingsRequest,
+    fields: [
+        (file, "file", enum(crate::v2::SettingsFile)),
+        (edits, "edits", plain),
     ]
 );
 crate::protojson::impl_enum!(TurnState, ["TURN_STATE_UNSPECIFIED", "TURN_STATE_ADMITTED", "TURN_STATE_RUNNING", "TURN_STATE_FINISHED", "TURN_STATE_FAILED", "TURN_STATE_CANCELLED"]);

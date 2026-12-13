@@ -458,7 +458,7 @@ async fn temporary_session_scratch_dir_and_validation() {
         .clone();
     let id = session["id"].as_str().unwrap();
     let workdir = PathBuf::from(session["workdir"].as_str().unwrap());
-    assert_eq!(workdir, scratch.join(id));
+    assert_eq!(workdir, scratch.canonicalize().unwrap().join(id));
     assert!(workdir.is_dir());
     #[cfg(unix)]
     {

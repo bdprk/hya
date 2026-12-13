@@ -14,22 +14,47 @@ export const sandboxPolicies: readonly SandboxPolicy[] = ["required", "best-effo
 export interface SandboxPlan { readonly argv: string[]; readonly isolated: boolean; readonly warning?: string }
 export interface SandboxRequest { readonly argv: string[]; readonly policy: SandboxPolicy; readonly readable: readonly string[]; readonly platform?: NodeJS.Platform; readonly probe?: SandboxProbe; readonly cacheRoot?: string; readonly confineBin?: string }
 export class SandboxUnavailableError extends Error {}
-const probed = new Map<string, Promise<string | undefined>>(), runProbe: SandboxProbe = async (argv) => { try { const c = Bun.spawn(argv, { env: {}, stdin: "ignore", stdout: "ignore", stderr: "pipe" }), [code, err] = await Promise.all([c.exited, new Response(c.stderr).text()]); return code === 0 ? undefined : err.trim().split("\n")[0] || `exited with status ${code}` } catch (e) { return e instanceof Error ? e.message : String(e) } }
+const runProbe: SandboxProbe = async (argv) => { try { const c = Bun.spawn(argv, { env: {}, stdin: "ignore", stdout: "ignore", stderr: "pipe" }), [code, err] = await Promise.all([c.exited, new Response(c.stderr).text()]); return code === 0 ? undefined : err.trim().split("\n")[0] || `exited with status ${code}` } catch (e) { return e instanceof Error ? e.message : String(e) } }
+// A supplied probe has its own in-memory cache and never populates the real launcher cache.
+const probed = new WeakMap<SandboxProbe, Map<string, Promise<string | undefined>>>()
 export async function planSandbox(req: SandboxRequest): Promise<SandboxPlan> {
   const { argv, policy } = req, platform = req.platform ?? process.platform; if (!argv.length) throw new SandboxUnavailableError("empty extension command")
   if (policy === "disabled") return { argv, isolated: false, warning: "OS sandbox disabled by preference; the extension VM still applies" }
   let reason: string | undefined = platform === "linux" || platform === "darwin" ? undefined : "unsupported platform"
   if (!reason) {
     const readable = [...new Set(await Promise.all(req.readable.map((p) => realpath(p).catch(() => p))))]
-    const tryLauncher = async (launcher: string[], confineBin?: string) => {
-      const k = JSON.stringify(launcher); let p = probed.get(k)
-      if (!p) {
-        const meta = confineBin ? { confineBin, mtime: await stat(confineBin).then((s) => Math.floor(s.mtimeMs), () => 0) } : { confine: sha256(await readFile(confineScript)) }, cacheKey = sha256(JSON.stringify({ bun: argv[0], bunVersion: process.versions.bun ?? process.version, ...meta, platform, release: osRelease() })), path = req.cacheRoot ? join(req.cacheRoot, "sandbox-probe.json") : undefined
-        probed.set(k, p = (async () => { if (path) { try { const v = JSON.parse(await readFile(path, "utf8")) as { key?: unknown; reason?: unknown }; if (v.key === cacheKey && (v.reason === undefined || typeof v.reason === "string")) return v.reason } catch {} } const res = await (req.probe ?? runProbe)([...launcher, argv[0]!, "--version"]); if (path) { try { await mkdir(req.cacheRoot!, { recursive: true }); await writeFile(path, JSON.stringify({ key: cacheKey, reason: res })) } catch {} } return res })())
+    const probe = req.probe ?? runProbe
+    let cache = probed.get(probe)
+    if (!cache) probed.set(probe, cache = new Map())
+    const tryLauncher = (launcher: string[], native = false) => {
+      const command = [...launcher, argv[0]!, "--version"], key = JSON.stringify([platform, ...command])
+      let pending = cache.get(key)
+      if (!pending) {
+        pending = (async () => {
+          if (!req.cacheRoot || req.probe) return probe(command)
+          // A failed native probe and a successful fallback must both survive a restart.
+          const path = join(req.cacheRoot, native ? "sandbox-probe-native.json" : "sandbox-probe.json")
+          const revision = native ? (await stat(launcher[0]!)).mtimeMs : sha256(await readFile(confineScript))
+          const cacheKey = sha256(JSON.stringify({ key, revision, bunVersion: process.versions.bun ?? process.version, release: osRelease() }))
+          try {
+            const v = JSON.parse(await readFile(path, "utf8")) as { key?: unknown; reason?: unknown }
+            if (v.key === cacheKey && (v.reason === undefined || typeof v.reason === "string")) return v.reason
+          } catch {}
+          const result = await probe(command)
+          try {
+            await mkdir(req.cacheRoot, { recursive: true })
+            await writeFile(path, JSON.stringify({ key: cacheKey, reason: result }))
+          } catch {}
+          return result
+        })().catch((e: unknown) => e instanceof Error ? e.message : String(e))
+        cache.set(key, pending)
       }
-      return p
+      return pending
     }
-    if (platform === "linux" && req.confineBin && !req.probe) { const native = [req.confineBin, "__confine", ...readable, "--"]; if ((await tryLauncher(native, req.confineBin)) === undefined) return { argv: [...native, ...argv], isolated: true } }
+    if (req.confineBin) {
+      const native = [req.confineBin, "__confine", ...readable, "--"]
+      if ((await tryLauncher(native, true)) === undefined) return { argv: [...native, ...argv], isolated: true }
+    }
     const launcher = [argv[0]!, "--config=/dev/null", confineScript, ...readable, "--"]; if ((reason = await tryLauncher(launcher)) === undefined) return { argv: [...launcher, ...argv], isolated: true }
   }
   const msg = `no OS sandbox on ${platform} (${reason})`; if (policy === "required") throw new SandboxUnavailableError(msg); return { argv, isolated: false, warning: `${msg}; the extension VM still applies` }

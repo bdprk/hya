@@ -34,6 +34,11 @@ hya migrate [--from <pi|codex|claude>...] [--dry-run] [--force] [--dir <DIR>] [-
 | `--scope <SCOPE>` | `all` | Choose `all` (user + project), `user` (only `~/.config/hya` and `~/.local/share/hya`), or `project` (only `<dir>/.hya` and `<dir>/AGENTS.md`). |
 | `--json` | `false` | Emit a machine-readable JSON report. Raw secrets and API keys are always redacted. |
 
+Without `--force`, Hya stages a new skill directory before publishing it on
+Linux and macOS. If another process creates the destination during staging,
+Hya skips the skill. On filesystems without exclusive rename support, Hya
+creates the directory exclusively before copying its files.
+
 ## What gets migrated
 
 All source directories are strictly **read-only**—`hya migrate` never edits or deletes files under `~/.claude`, `~/.codex`, `~/.pi`, or your project's `.claude`/`.codex`/`.pi`/`.mcp.json` paths. Existing comments and unrelated settings in Hya's `config.toml` and `models.toml` are preserved.

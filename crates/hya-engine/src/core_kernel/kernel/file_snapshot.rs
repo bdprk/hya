@@ -1,4 +1,9 @@
 use super::ToolFileCheckpoint;
+use crate::tool::{
+    effects::{ResourceKey, ToolCallEffects},
+    path::resolve_file,
+    project_scope::resolve_path,
+};
 use crate::{
     core_kernel::error::CoreError,
     store::{FileBlob, SessionStore},
@@ -9,8 +14,8 @@ use hya_native_v3_wire::domain::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
-    path::{Component, Path, PathBuf},
+    collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry},
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -22,42 +27,112 @@ enum Prior {
     Absent,
     NotFile,
     Content(Vec<u8>),
+    // Keep bytes for comparison only when the change cannot be attributed to this tool.
+    Observed(Vec<u8>, &'static str),
     Omitted(u64, Option<SystemTime>, &'static str),
 }
 #[derive(Clone, Debug, Default)]
-enum Capture {
-    #[default]
-    None,
-    Read(Option<PathBuf>, Option<PathBuf>),
-    Paths(Vec<(PathBuf, Prior)>),
+pub struct FileCapture {
+    reads: BTreeSet<PathBuf>,
+    grep: Option<(PathBuf, Option<BTreeSet<ResourceKey>>)>,
+    // One preimage per destination, one observation per name used by the tool.
+    writes: BTreeMap<PathBuf, (BTreeSet<PathBuf>, Prior)>,
 }
-#[derive(Clone, Debug, Default)]
-pub struct FileCapture(Capture);
+
+fn local_target(wd: &Path, raw: &str, keys: Option<&BTreeSet<ResourceKey>>) -> Option<PathBuf> {
+    if raw.contains("://") {
+        return None;
+    }
+    let path = resolve_file(wd, raw);
+    if let Some(keys) = keys {
+        // A mixed call may name a virtual document like a local file. Match
+        // resolved path components even when a declared directory is new.
+        let target = resolve_path(&path).ok()?;
+        if !keys
+            .iter()
+            .any(|key| matches!(key, ResourceKey::Path(p) if target.starts_with(p.path())))
+        {
+            return None;
+        }
+    }
+    Some(path)
+}
+
 impl FileCapture {
+    pub(crate) fn retain_writes(&mut self, written: crate::tool::tool_host::WrittenFiles) {
+        use crate::tool::tool_host::FileWrite;
+        self.writes.retain(|target, (names, prior)| {
+            let record = std::iter::once(target)
+                .chain(names.iter())
+                .find_map(|name| written.get(name));
+            let Some(record) = record else { return false };
+            if let Prior::Content(bytes) = prior {
+                match record {
+                    FileWrite::Opened => {}
+                    FileWrite::Overwritten(content) => {
+                        return content.as_bytes() != bytes.as_slice();
+                    }
+                    // A normalizer reports that it wrote, but not which bytes it left
+                    // behind. Keep the preimage only for comparison if a job overlapped.
+                    FileWrite::NormalizedDuringJob => {
+                        *prior = Prior::Observed(
+                            std::mem::take(bytes),
+                            "normalized while a background job was running",
+                        );
+                    }
+                }
+            }
+            true
+        });
+    }
+
     pub async fn before(tool: &str, input: &Value, wd: &Path) -> Self {
+        Self::before_with_effects(tool, input, wd, None).await
+    }
+
+    pub(crate) async fn before_with_effects(
+        tool: &str,
+        input: &Value,
+        wd: &Path,
+        effects: Option<&ToolCallEffects>,
+    ) -> Self {
+        let mixed = effects.filter(|e| {
+            e.read_set
+                .iter()
+                .chain(&e.write_set)
+                .any(|t| matches!(t, ResourceKey::Uri(_)))
+        });
+        let local_write = |raw: &str| local_target(wd, raw, mixed.map(|e| &e.write_set));
         match tool {
             "read" | "lsp" | "grep" => {
                 let raw = txt(input, "path")
                     .filter(|p| !p.is_empty())
                     .or_else(|| txt(input, "filePath"));
-                let p = raw.filter(|p| !p.contains("://")).map(|p| resolve(wd, p));
-                Self(Capture::Read(p, (tool == "grep").then(|| wd.to_path_buf())))
+                let path = raw.and_then(|p| local_target(wd, p, mixed.map(|e| &e.read_set)));
+                let grep = (tool == "grep"
+                    && mixed.is_none_or(|e| {
+                        e.read_set.iter().any(|k| matches!(k, ResourceKey::Path(_)))
+                    }))
+                .then(|| (wd.to_path_buf(), mixed.map(|e| e.read_set.clone())));
+                Self {
+                    reads: path.into_iter().collect(),
+                    grep,
+                    ..Self::default()
+                }
             }
             "write" | "edit" | "apply_patch" | "patch" => {
-                let paths: Vec<_> = if matches!(tool, "write" | "edit") {
-                    let raw = txt(input, "path").or_else(|| txt(input, "file_path"));
-                    raw.filter(|p| !p.contains("://"))
-                        .map(|p| resolve(wd, p))
+                let paths: BTreeSet<_> = if matches!(tool, "write" | "edit") {
+                    txt(input, "path")
+                        .or_else(|| txt(input, "file_path"))
+                        .and_then(local_write)
                         .into_iter()
                         .collect()
                 } else {
                     crate::tool::path::patch_input_paths(input)
-                        .map(|p| resolve(wd, p))
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
+                        .filter_map(local_write)
                         .collect()
                 };
-                let mut cap = Self(Capture::Paths(Vec::with_capacity(paths.len())));
+                let mut cap = Self::default();
                 cap.add_paths(paths).await;
                 cap
             }
@@ -65,33 +140,34 @@ impl FileCapture {
         }
     }
     pub async fn add_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
-        let mut extra = None;
-        for p in paths {
-            let list = match &mut self.0 {
-                Capture::Paths(v) => v,
-                Capture::None | Capture::Read(..) => extra.get_or_insert_with(Vec::new),
-            };
-            if !list.iter().any(|(e, _)| e == &p) {
-                list.push((p.clone(), read_prior(&p, MAX_FILE_BYTES).await));
+        for path in paths {
+            // FileChange stores UTF-8 names. A lossy spelling may name another file.
+            if path.to_str().is_none() {
+                continue;
             }
-        }
-        if let Some(v) = extra {
-            self.0 = Capture::Paths(v);
+            // An unreadable target has no aliases we can prove. Keep the
+            // named entry so read_prior can report it as omitted.
+            let target = resolve_path(&path).unwrap_or_else(|_| path.clone());
+            let (names, _) = match self.writes.entry(target) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let prior = read_prior(&path, MAX_FILE_BYTES).await;
+                    entry.insert((BTreeSet::new(), prior))
+                }
+            };
+            names.insert(path);
         }
     }
     pub fn merge_writes(&mut self, late: Self) {
-        let Capture::Paths(late) = late.0 else { return };
-        match &mut self.0 {
-            Capture::Paths(prior) => {
-                for (p, s) in late {
-                    if !prior.iter().any(|(e, _)| e == &p) {
-                        prior.push((p, s));
-                    }
-                }
-            }
-            Capture::None | Capture::Read(..) => self.0 = Capture::Paths(late),
+        for (target, (names, prior)) in late.writes {
+            let (existing, _) = self
+                .writes
+                .entry(target)
+                .or_insert_with(|| (BTreeSet::new(), prior));
+            existing.extend(names);
         }
     }
+
     pub async fn finish(
         self,
         store: &SessionStore,
@@ -126,54 +202,107 @@ impl FileCapture {
         budget: &mut BatchBlobBudget,
         checkpoint: &mut Option<ToolFileCheckpoint>,
     ) -> Result<CapturedFiles, CoreError> {
-        if matches!(self.0, Capture::None) {
+        let Self {
+            mut reads,
+            grep,
+            writes,
+        } = self;
+        if reads.is_empty() && grep.is_none() && writes.is_empty() {
             return Ok((vec![], None, vec![]));
         }
         let ((watches, wd), mut stamps) = (ws, Vec::new());
         if checkpoint.is_none() {
             *checkpoint = Some(watches.tool_cut(wd, session).await);
         }
-        let changed = match self.0 {
-            Capture::None => unreachable!("empty capture returned above"),
-            Capture::Read(path, grep_wd) => {
-                if let Some(out) = output {
-                    let mut ps: BTreeSet<PathBuf> = path.into_iter().collect();
-                    let gs = out
-                        .pointer("/metadata/display/groups")
-                        .and_then(Value::as_array);
-                    if let (Some(wd), Some(gs)) = (grep_wd, gs) {
-                        ps.extend(
-                            gs.iter()
-                                .filter_map(|g| txt(g, "path"))
-                                .map(|p| resolve(&wd, p)),
-                        );
-                    }
-                    for p in ps {
-                        if let Some(s) = stamp(&p).await
-                            && s.size.is_some()
-                        {
-                            stamps.push(s);
-                        }
-                    }
-                }
-                vec![]
+        if let Some((wd, local_reads)) = grep
+            && let Some(groups) = output
+                .and_then(|out| out.pointer("/metadata/display/groups"))
+                .and_then(Value::as_array)
+        {
+            reads.extend(
+                groups
+                    .iter()
+                    .filter_map(|g| txt(g, "path"))
+                    .filter_map(|p| local_target(&wd, p, local_reads.as_ref())),
+            );
+        }
+        let mut changed = Vec::new();
+        for (target, (mut names, prior)) in writes {
+            reads.remove(&target);
+            for name in &names {
+                reads.remove(name);
             }
-            Capture::Paths(paths) => {
-                let mut ch = Vec::new();
-                for (p, prior) in paths {
-                    let diff = changed_since(&p, &prior).await;
-                    if (diff || output.is_some())
-                        && let Some(s) = stamp(&p).await
-                    {
+            // A moved link may have written a different file. Its preimage is unknown.
+            for name in names.extract_if(.., |p| {
+                p != &target && !resolve_path(p).is_ok_and(|now| now == target)
+            }) {
+                if output.is_some() || changed_since(&name, &prior).await {
+                    if let Some(s) = stamp(&name).await {
                         stamps.push(s);
                     }
-                    if diff {
-                        ch.push((p, prior));
+                    changed.push((
+                        name,
+                        Prior::Observed(Vec::new(), "link target changed during write"),
+                        false,
+                    ));
+                }
+            }
+            let Some(first) = names.first() else { continue };
+            let diff = changed_since(&target, &prior).await;
+            let alias = names.len() > 1 || *first != target;
+            if diff || output.is_some() {
+                for name in &names {
+                    if let Some(s) = stamp(name).await {
+                        stamps.push(s);
                     }
                 }
-                ch
+                if !names.contains(&target)
+                    && target.to_str().is_some()
+                    && let Some(s) = stamp(&target).await
+                {
+                    stamps.push(s);
+                }
             }
-        };
+            if diff {
+                // Older sessions may already have an undo chain under a link name.
+                let legacy = if alias && target.to_str().is_some() {
+                    store
+                        .with_projection(session, |pr| {
+                            pr.session
+                                .messages
+                                .iter()
+                                .flat_map(|m| &m.file_changes)
+                                .rev()
+                                .find(|f| {
+                                    Path::new(&f.path) != target
+                                        && names.contains(Path::new(&f.path))
+                                })
+                                .filter(|f| !f.pinned && f.before.restorable())
+                                .map(|f| PathBuf::from(&f.path))
+                        })
+                        .await?
+                } else {
+                    None
+                };
+                if target.to_str().is_none() {
+                    changed.push((first.clone(), prior, false));
+                } else if let Some(path) = legacy {
+                    changed.push((path, prior, false));
+                } else {
+                    // Reported and secondary writes can already be resolved here.
+                    changed.push((target, prior, true));
+                }
+            }
+        }
+        if output.is_some() {
+            for p in reads {
+                if let Some(s) = stamp(&p).await
+                    && s.size.is_some()
+                {
+                    stamps.push(s);
+                }
+            }
+        }
         if let Some(cp) = checkpoint {
             cp.observe(&stamps);
         }
@@ -181,12 +310,14 @@ impl FileCapture {
             return Ok((vec![], None, stamps));
         }
         let (mut blobs, mut files) = (vec![], Vec::with_capacity(changed.len()));
-        for (p, prior) in changed {
+        for (p, prior, pinned) in changed {
+            let observed = matches!(prior, Prior::Observed(..));
             let before = budget.keep_prior(store, session, prior, &mut blobs).await?;
             files.push(FileChange {
                 path: p.to_string_lossy().into_owned(),
                 before,
-                observed: false,
+                observed,
+                pinned,
             });
         }
         let ev = Event::FilesChanged {
@@ -205,7 +336,7 @@ async fn stamp(p: &Path) -> Option<FileStamp> {
     let abs = std::path::absolute(p).ok()?;
     stamp_metadata(&abs, tokio::fs::metadata(&abs).await)
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn stamp_sync(p: &Path) -> Option<FileStamp> {
     stamp_metadata(p, std::fs::metadata(p))
 }
@@ -256,24 +387,6 @@ pub fn observation(session: SessionId, external: bool, files: Vec<FileStamp>) ->
         files,
     })
 }
-fn resolve(wd: &Path, p: &str) -> PathBuf {
-    let (raw, mut out) = (Path::new(p), PathBuf::new());
-    let joined = if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        wd.join(raw)
-    };
-    for c in joined.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            o => out.push(o.as_os_str()),
-        }
-    }
-    out
-}
 async fn read_prior(p: &Path, limit: u64) -> Prior {
     let m = match tokio::fs::metadata(p).await {
         Ok(m) => m,
@@ -320,8 +433,8 @@ async fn changed_since(p: &Path, prior: &Prior) -> bool {
         (Prior::Absent, None) => false,
         (Prior::Absent, Some(m)) => m.is_file(),
         (Prior::NotFile, m) => m.is_some_and(|m| m.is_file()),
-        (Prior::Content(_) | Prior::Omitted(..), None) => true,
-        (Prior::Content(b), Some(m)) => {
+        (Prior::Content(_) | Prior::Observed(..) | Prior::Omitted(..), None) => true,
+        (Prior::Content(b) | Prior::Observed(b, _), Some(m)) => {
             !m.is_file()
                 || m.len() != b.len() as u64
                 || tokio::fs::read(p).await.map_or(true, |c| c != *b)
@@ -378,6 +491,7 @@ impl BatchBlobBudget {
         let bytes = match prior {
             Prior::Absent | Prior::NotFile => return Ok(FileState::Absent),
             Prior::Content(b) => b,
+            Prior::Observed(b, r) => return omitted(b.len() as u64, r),
             Prior::Omitted(size, _, r) => return omitted(size, r),
         };
         let size = bytes.len() as u64;
@@ -414,6 +528,221 @@ impl BatchBlobBudget {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn mixed_effects_do_not_capture_an_unrelated_local_namesake() {
+        use crate::tool::effects::{EffectClass, Exclusivity, ReportedEffects};
+        let dir = tempfile::tempdir().unwrap();
+        let effects = ReportedEffects {
+            class: EffectClass::WorkspaceWrite,
+            exclusivity: Exclusivity::Concurrent,
+            reads: vec!["config.txt".into()],
+            writes: vec!["virt://doc.txt".into(), "cache.txt".into()],
+        }
+        .resolve(dir.path());
+        let cap = FileCapture::before_with_effects(
+            "write",
+            &json!({"path":"doc.txt", "cache":"cache.txt"}),
+            dir.path(),
+            Some(&effects),
+        )
+        .await;
+        assert!(cap.writes.is_empty());
+        let read = FileCapture::before_with_effects(
+            "read",
+            &json!({"path":"config.txt"}),
+            dir.path(),
+            Some(&effects),
+        )
+        .await;
+        assert!(read.reads.contains(&dir.path().join("config.txt")));
+    }
+
+    #[tokio::test]
+    async fn mixed_grep_observes_local_groups_without_an_input_path() {
+        use crate::tool::effects::{EffectClass, Exclusivity, ReportedEffects};
+        let dir = tempfile::tempdir().unwrap();
+        let effects = ReportedEffects {
+            class: EffectClass::ReadOnly,
+            exclusivity: Exclusivity::Concurrent,
+            reads: vec!["src.txt".into(), "virt://index".into()],
+            writes: vec!["cache".into()],
+        }
+        .resolve(dir.path());
+        std::fs::write(dir.path().join("src.txt"), "needle").unwrap();
+        std::fs::write(dir.path().join("index"), "unrelated").unwrap();
+        let mut cap = FileCapture::before_with_effects(
+            "grep",
+            &json!({"pattern":"needle"}),
+            dir.path(),
+            Some(&effects),
+        )
+        .await;
+        // A static write selector can add a cache alongside queried read targets.
+        cap.add_paths([dir.path().join("cache")]).await;
+        std::fs::write(dir.path().join("cache"), "result").unwrap();
+        let store = SessionStore::connect_memory().await.unwrap();
+        let watches = super::super::WorkspaceWatches::default();
+        let (_, event, stamps) = cap
+            .finish(
+                &store,
+                SessionId::new(),
+                MessageId::new(),
+                ToolCallId::new(),
+                Some(&json!({"metadata":{"display":{"groups":[{"path":"src.txt"},{"path":"index"}]}}})),
+                (&watches, dir.path()),
+            )
+            .await
+            .unwrap();
+        assert!(
+            stamps.iter().any(|s| s.path.ends_with("src.txt")),
+            "{stamps:?}"
+        );
+        assert!(stamps.iter().any(|s| s.path.ends_with("cache")));
+        assert_eq!(stamps.len(), 2);
+        let Some(Event::FilesChanged { files, .. }) = event else {
+            panic!()
+        };
+        assert_eq!(files.len(), 1);
+        assert!(files[0].path.ends_with("cache"));
+    }
+
+    #[tokio::test]
+    async fn a_link_retargeted_during_a_write_has_no_reliable_preimage() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let link = root.join("link");
+        std::fs::write(root.join("a"), "old").unwrap();
+        std::fs::write(root.join("b"), "other").unwrap();
+        std::os::unix::fs::symlink("a", &link).unwrap();
+        let cap = FileCapture::before("write", &json!({"path":"link"}), &root).await;
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("b", &link).unwrap();
+        std::fs::write(&link, "new").unwrap();
+
+        let store = SessionStore::connect_memory().await.unwrap();
+        let watches = super::super::WorkspaceWatches::default();
+        let (_, event, stamps) = cap
+            .finish(
+                &store,
+                SessionId::new(),
+                MessageId::new(),
+                ToolCallId::new(),
+                Some(&json!({})),
+                (&watches, &root),
+            )
+            .await
+            .unwrap();
+        let Some(Event::FilesChanged { files, .. }) = event else {
+            panic!()
+        };
+        assert_eq!(files.len(), 1);
+        assert!(
+            matches!(&files[0].before, FileState::Omitted { reason, .. }
+            if reason == "link target changed during write"),
+            "{files:?}"
+        );
+        assert_eq!(files[0].path, link.to_string_lossy());
+        assert!(files[0].observed);
+        assert!(!stamps.iter().any(|s| s.path.ends_with("/a")));
+    }
+
+    #[tokio::test]
+    async fn patch_updates_every_alias_but_saves_one_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = root.join("target");
+        std::fs::write(&target, "old").unwrap();
+        for name in ["a", "z"] {
+            std::os::unix::fs::symlink("target", root.join(name)).unwrap();
+        }
+        let old = stamp(&root.join("z")).await.unwrap();
+        let mut known = BTreeMap::from([(old.path.clone(), old)]);
+        let cap = FileCapture::before(
+            "apply_patch",
+            &json!({"patchText":"*** Begin Patch\n*** Update File: a\n@@\n-old\n+new\n*** Update File: z\n@@\n-new\n+changed\n*** End Patch"}),
+            &root,
+        )
+        .await;
+        std::fs::write(root.join("a"), "changed").unwrap();
+        let store = SessionStore::connect_memory().await.unwrap();
+        let watches = super::super::WorkspaceWatches::default();
+        let (_, event, stamps) = cap
+            .finish(
+                &store,
+                SessionId::new(),
+                MessageId::new(),
+                ToolCallId::new(),
+                Some(&json!({})),
+                (&watches, &root),
+            )
+            .await
+            .unwrap();
+        known.extend(stamps.into_iter().map(|s| (s.path.clone(), s)));
+        assert_eq!(external_changes(&known).await, vec![]);
+        let Some(Event::FilesChanged { files, .. }) = event else {
+            panic!()
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, target.to_string_lossy());
+        assert!(files[0].pinned);
+    }
+
+    #[tokio::test]
+    async fn writes_preserve_the_observed_link_name_across_sessions() {
+        use crate::tool::effects::{EffectClass, Exclusivity, ReportedEffects};
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link.txt");
+        let file = dir.path().join("target.txt");
+        std::os::unix::fs::symlink("target.txt", &link).unwrap();
+        let store = SessionStore::connect_memory().await.unwrap();
+        let watches = super::super::WorkspaceWatches::default();
+        let session = SessionId::new();
+        let mixed = ReportedEffects {
+            class: EffectClass::WorkspaceWrite,
+            exclusivity: Exclusivity::Concurrent,
+            reads: vec![],
+            writes: vec!["link.txt".into(), "virt://entry".into()],
+        }
+        .resolve(dir.path());
+        for effects in [None, Some(&mixed)] {
+            std::fs::write(&file, "a").unwrap();
+            // A previous read observed the link by its original spelling.
+            let old = stamp(&link).await.unwrap();
+            let mut known = BTreeMap::from([(old.path.clone(), old)]);
+            let mut cap = FileCapture::before_with_effects(
+                "write",
+                &json!({"path":"link.txt"}),
+                dir.path(),
+                effects,
+            )
+            .await;
+            if effects.is_some() {
+                cap.add_paths([file.canonicalize().unwrap()]).await;
+            }
+            std::fs::write(&link, "bb").unwrap();
+            let (_, event, stamps) = cap
+                .finish(
+                    &store,
+                    session,
+                    MessageId::new(),
+                    ToolCallId::new(),
+                    Some(&json!({})),
+                    (&watches, dir.path()),
+                )
+                .await
+                .unwrap();
+            known.extend(stamps.into_iter().map(|s| (s.path.clone(), s)));
+            assert_eq!(external_changes(&known).await, vec![]);
+            let Some(Event::FilesChanged { files, .. }) = event else {
+                panic!()
+            };
+            assert_eq!(files.len(), 1);
+            let target = file.canonicalize().unwrap();
+            assert!(known.contains_key(target.to_str().unwrap()));
+            assert_eq!(files[0].path, target.to_string_lossy());
+        }
+    }
 
     #[tokio::test]
     async fn capture_write_edit_read_and_blob_dedup_workflow() {

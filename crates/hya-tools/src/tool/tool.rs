@@ -16,7 +16,9 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use crate::tool::{
-    effects::{EffectQuery, EffectSelector, EffectsFn, Exclusivity, ToolCallEffects},
+    effects::{
+        EffectQuery, EffectSelector, EffectsFn, Exclusivity, ToolCallEffects, WriteTracking,
+    },
     handle::{ArtifactPlane, DynamicUriHandler, HandleRouter, SchemeRegistryError, UriSchemaPlane},
     interaction::InteractionPlane,
     permission::{Action, Invocation, Mode, PermissionPlane, Resource},
@@ -204,6 +206,9 @@ impl ToolOperation {
 }
 
 pub trait Tool: Send + Sync {
+    fn write_tracking(&self, _effects: &ToolCallEffects) -> WriteTracking {
+        WriteTracking::Untracked
+    }
     fn name(&self) -> &str;
     fn schema(&self) -> ToolSchema;
     fn result_policy(&self) -> ToolResultPolicy {
@@ -231,6 +236,9 @@ impl NamedTool {
     }
 }
 impl Tool for NamedTool {
+    fn write_tracking(&self, effects: &ToolCallEffects) -> WriteTracking {
+        self.inner.write_tracking(effects)
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -308,6 +316,7 @@ impl ResolvedTool {
             || ToolCallEffects::for_permission(self.permission),
             |f| f(input, wd),
         );
+        eff.write_tracking = self.tool.write_tracking(&eff);
         if self.tool.ends_turn() || self.permission == ToolPermission::Task {
             eff.barrier = true;
             eff.exclusivity = Exclusivity::Exclusive;
