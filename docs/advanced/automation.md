@@ -48,27 +48,19 @@ You can also bound total wall-clock execution time with `--time-budget <SECS>`, 
 hya exec --ephemeral --time-budget 300 "Run the test suite and report any flaky tests"
 ```
 
-In direct `hya exec` runs, hya checks for absolute paths named in the prompt
-that were absent at the start and are still missing when the model finishes.
-For example, a prompt might ask for a report at `/work/report.txt`. The check
-skips relative paths and one-segment paths such as `/health`.
-
-- Without a time budget, once the lead has used a tool and would otherwise
-  finish, hya can send **one** reminder about missing paths inside the session
-  work directory. It skips paths containing `..` components and symbolic links.
-  The lead can finish with a path still absent, for example when the prompt
-  used it as an example or asked for its removal.
-- `--time-budget` enables the deliverable gate across absolute paths. While a
-  path is missing, hya asks the model to create the outputs the request calls
-  for. If a path was only an example, the model can explain that in its final
-  message. The gate stops after at most two consecutive replies without a
-  tool call or when the deadline expires.
+`--time-budget` enables the deliverable gate. At startup hya records absolute
+paths in the prompt that are missing, such as `/work/report.txt`. It skips
+relative paths and one-segment paths such as `/health`. If a recorded path is
+still missing when the model finishes, hya asks it to create the requested
+outputs. The model can explain that a path was only an example. The gate stops
+after at most two consecutive replies without a tool call or when the deadline
+expires. Without a budget, hya skips the path check.
 
 After a tool runs, `hya exec --time-budget <SECS>` can ask the model for one
 completion check before exit when enough time remains. It asks the model
 to reuse checks that still cover the final state and investigate only missing
 or stale evidence. Its cleanup reminder covers unintended changes the agent
-made in the workspace. Without a budget, hya skips this broader review.
+made in the workspace. Without a budget, hya skips this review.
 
 The built-in `bash` tool kills a command's process group when its effective timeout expires
 and returns the output captured so far. In a budgeted run, an omitted `timeout` is limited
