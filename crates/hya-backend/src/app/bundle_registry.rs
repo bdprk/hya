@@ -419,45 +419,46 @@ impl BundleRegistryRecord {
         self.verify_archive_in(archive_cache_dir, |digest, sig| {
             v.verify_artifact_bundle(digest, sig, p).is_ok()
         })
+        .0
     }
 
     fn verify_archive_in(
         &self,
         archive_cache_dir: Option<&Path>,
         verify_signature: impl FnOnce([u8; 32], &str) -> bool,
-    ) -> TrustTier {
+    ) -> (TrustTier, Option<PreparedCatalog>) {
         if self.trust_tier != TrustTier::Official {
-            return self.trust_tier;
+            return (self.trust_tier, None);
         }
         let (Some(dig), Some(sig)) = (self.archive_sha256, self.sigstore_bundle_json.as_deref())
         else {
-            return TrustTier::Local;
+            return (TrustTier::Local, None);
         };
         if dig != self.source_digest {
-            return TrustTier::Local;
+            return (TrustTier::Local, None);
         }
         let arch: Cow<'_, [u8]> = if let Some(inline) = self.signed_archive.as_deref() {
             if inline.len() > crate::bundle::PUBLIC_PACKAGE_MAX_BYTES
                 || Sha256::digest(inline)[..] != dig
             {
-                return TrustTier::Local;
+                return (TrustTier::Local, None);
             }
             Cow::Borrowed(inline)
         } else if let Some(dir) = archive_cache_dir {
             match load_signed_archive(dir, &dig) {
                 Ok(bytes) => Cow::Owned(bytes),
-                Err(_) => return TrustTier::Local,
+                Err(_) => return (TrustTier::Local, None),
             }
         } else {
-            return TrustTier::Local;
+            return (TrustTier::Local, None);
         };
         if verify_signature(dig, sig)
-            && inspect_public_package_prepared_only(&arch)
-                .is_ok_and(|p| p.bytes() == self.prepared_bytes)
+            && let Ok(prepared) = inspect_public_package_prepared_only(&arch)
+            && prepared.bytes() == self.prepared_bytes
         {
-            TrustTier::Official
+            (TrustTier::Official, Some(prepared))
         } else {
-            TrustTier::Local
+            (TrustTier::Local, None)
         }
     }
 }
@@ -3088,9 +3089,7 @@ async fn verify_records_parallel(
             })
             .flatten();
         let verify_one = |record: BundleRegistryRecord| {
-            let mut prepared =
-                decode_record(&record).map_err(|error| unreadable_record_ref(&record, &error))?;
-            let trust_tier =
+            let (trust_tier, archived) =
                 record.verify_archive_in(archive_cache_dir.as_deref(), |digest, sig| {
                     verifier.as_ref().is_some_and(|verifier| {
                         verifier
@@ -3098,6 +3097,15 @@ async fn verify_records_parallel(
                             .is_ok()
                     })
                 });
+            // Archive inspection validated these exact bytes. The registry's digest and
+            // identity are independent fields and must still agree.
+            let mut prepared = match archived {
+                Some(p) if p.digest() == record.prepared_digest => {
+                    check_record_identity(&record, p)
+                }
+                _ => decode_record(&record),
+            }
+            .map_err(|error| unreadable_record_ref(&record, &error))?;
             prepared.set_verified_trust(trust_tier);
             if let Some(dir) = native_cache_dir.as_deref() {
                 match extract_native_library(dir, &prepared.bundles()[0]) {
@@ -3173,6 +3181,13 @@ fn unreadable_record_ref(
 fn decode_record(r: &BundleRegistryRecord) -> Result<PreparedCatalog, String> {
     let p = PreparedCatalog::decode(&r.prepared_bytes, &r.prepared_digest)
         .map_err(|e| e.to_string())?;
+    check_record_identity(r, p)
+}
+
+fn check_record_identity(
+    r: &BundleRegistryRecord,
+    p: PreparedCatalog,
+) -> Result<PreparedCatalog, String> {
     let [b] = p.bundles() else {
         return Err("prepared catalog must contain exactly one bundle".into());
     };
@@ -5009,7 +5024,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut reg =
             BundleRegistry::connect(&dir.path().join("registry.sqlite3").to_string_lossy()).await?;
-        let (archive, _, cand, mut prov) = archive_fixture("1.0.0");
+        let (archive, original, cand, mut prov) = archive_fixture("1.0.0");
         let (root, sig) = signed_v1_archive_fixture();
         let root_path = dir.path().join("trusted_root.json");
         std::fs::write(&root_path, &root)?;
@@ -5052,8 +5067,32 @@ mod tests {
         std::fs::write(&root_path, &root)?;
         assert_archive_tier(&reg, TrustTier::Official).await?;
 
-        // A valid signature and archive must also authorize the exact installed manifest.
+        // Even a matching signed archive cannot replace the registry's own checks.
         let (_, _, different, _) = archive_fixture("1.1.0");
+        for (version, digest, message) in [
+            (
+                "1.0.0",
+                different.prepared_digest.as_str(),
+                "prepared catalog digest mismatch",
+            ),
+            (
+                "1.1.0",
+                original.digest(),
+                "registry metadata does not match",
+            ),
+        ] {
+            sqlx::query("UPDATE installed_bundle SET version = ?, prepared_digest = ?")
+                .bind(version)
+                .bind(digest)
+                .execute(&reg.pool)
+                .await?;
+            let snapshot = reg.snapshot_with_catalogs().await?;
+            assert!(snapshot.bundles.is_empty());
+            assert_eq!(snapshot.unreadable.len(), 1);
+            assert!(snapshot.unreadable[0].error.contains(message));
+        }
+
+        // A valid signature and archive must also authorize the exact installed manifest.
         sqlx::query("UPDATE installed_bundle SET version = '1.1.0', prepared_bytes = ?, prepared_digest = ?")
             .bind(different.prepared_bytes).bind(different.prepared_digest).execute(&reg.pool).await?;
         assert_archive_tier(&reg, TrustTier::Local).await?;
