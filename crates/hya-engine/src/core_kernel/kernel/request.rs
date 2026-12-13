@@ -198,6 +198,7 @@ fn is_bare_transient(t: &str) -> bool {
 }
 fn is_kernel_notice(t: &str) -> bool {
     super::is_empty_turn_notice(t)
+        || t == super::PROGRESS_CHECK
         || t.starts_with("[hya] Reasoning replay notice:")
         || t.starts_with(REASONING_DEADLINE_NOTICE_PREFIX)
 }

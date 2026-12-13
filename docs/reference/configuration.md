@@ -207,6 +207,8 @@ max_files = 500
 
 ### `context` & `provider_retry`
 
+When a tool-using turn first reaches 16,384 reported output tokens, Hya can include a short progress check in the next request. It asks the agent to focus on remaining requirements or finish if they are verified. It applies with or without a time budget. The check adds no model call or token limit. Deadline wrap-up and reasoning replay warnings take priority.
+
 Control context window occupancy accounting, automatic compaction thresholds (60% Goal checkpoint, 80% auto-compaction), and upstream provider retry budgets:
 
 ```toml

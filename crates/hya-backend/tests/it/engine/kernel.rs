@@ -5101,11 +5101,15 @@ fn todo_round(input: u64, reasoning: u64) -> Vec<FakeStep> {
 }
 
 fn reasoning_notice_requests(fx: &Fixture) -> Vec<usize> {
+    notice_requests(fx, REASONING_NOTICE)
+}
+
+fn notice_requests(fx: &Fixture, prefix: &str) -> Vec<usize> {
     let carries = |message: &Message| match message {
-        Message::User { parts, .. } => parts.iter().any(
-            |part| matches!(part, Part::Text { text, .. } if text.starts_with(REASONING_NOTICE)),
-        ),
-        Message::System { content, .. } => content.starts_with(REASONING_NOTICE),
+        Message::User { parts, .. } => parts
+            .iter()
+            .any(|part| matches!(part, Part::Text { text, .. } if text.starts_with(prefix))),
+        Message::System { content, .. } => content.starts_with(prefix),
         Message::Assistant { .. } => false,
     };
     (0..)
@@ -5113,6 +5117,26 @@ fn reasoning_notice_requests(fx: &Fixture) -> Vec<usize> {
         .filter(|(_, req)| req.messages.iter().any(carries))
         .map(|(i, _)| i)
         .collect()
+}
+
+async fn long_turn_reviews_the_goal_once_at_the_output_crossing() {
+    // Each tool round reports 8192 output tokens, including its reasoning.
+    let fx = fixture(
+        "long-turn",
+        FakeProvider::scripted_turns(vec![
+            todo_round(1_000, 8_172),
+            todo_round(10_000, 8_172),
+            todo_round(20_000, 8_172),
+            text("done"),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        fx.turn("work", &CancellationToken::new()).await.unwrap(),
+        FinishReason::Stop
+    );
+    assert_eq!(fx.provider.requests().len(), 4);
+    assert_eq!(notice_requests(&fx, "[hya] Progress check:"), [2]);
 }
 
 fn write_board(dir: &Path) {
@@ -6057,6 +6081,7 @@ async fn kernel_suite_7() {
 
 #[tokio::test]
 async fn kernel_suite_8() {
+    long_turn_reviews_the_goal_once_at_the_output_crossing().await;
     reasoning_drop_check_skips_uncomparable_google_image_rewrite_and_notice_rounds().await;
     reasoning_notice_interacts_with_rewrite_and_empty_turn().await;
     reasoning_drop_check_uses_the_serving_route().await;

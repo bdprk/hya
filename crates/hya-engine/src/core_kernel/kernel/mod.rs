@@ -38,6 +38,13 @@ pub use {
 };
 pub const AGENT: &str = "kernel";
 pub const EMPTY_TURN_NOTICES: usize = 2;
+const PROGRESS_CHECK_OUTPUT: u64 = 16_384;
+const PROGRESS_CHECK: &str = concat!(
+    "[hya] Progress check: compare the current result and evidence with the user's requirements. ",
+    "If all are verified, finish now. Otherwise focus the next action on a concrete gap. ",
+    "Respect requested optimization goals and stopping conditions. Skip unrequested refinements. ",
+    "No reply to this notice is needed.",
+);
 pub const COMPLETION_CHECK: &str = concat!(
     "[hya] Completion check, sent once before this run ends. Compare the result with the request itself, not with your memory of it.\n",
     "Use the existing tool results first. If they already verify the final state against the request, ",
@@ -389,6 +396,14 @@ pub async fn drive(
         let transient = request::ends_with_transient_notice(&req.messages);
         let carries_notice =
             pending_notice.is_some_and(|id| req.messages.iter().any(|m| m.id() == id));
+        let previous_output = proj
+            .session
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.id == message)
+            .and_then(|m| m.usage.as_ref())
+            .map_or(0, |u| u.tokens.output);
         drop(proj);
         let (round, served) = loop {
             let f = match harness.open(&mut req).await {
@@ -516,6 +531,13 @@ pub async fn drive(
         }
         if notify {
             pending_notice = Some(emit_sys(emit, session, REASONING_DROPPED_NOTICE.into()).await?);
+        } else if had_calls
+            && previous_output < PROGRESS_CHECK_OUTPUT
+            && usage.is_some_and(|u| u.output >= PROGRESS_CHECK_OUTPUT - previous_output)
+            && crate::tool::deadline::current()
+                .is_none_or(|d| d.stage() == crate::tool::deadline::Stage::Normal)
+        {
+            emit_sys(emit, session, PROGRESS_CHECK.into()).await?;
         }
         prev = had_calls.then_some(this);
         step += 1;
