@@ -129,17 +129,39 @@ impl Tool for StdTool {
                 json!({"pattern": {"type": "string", "description": "Literal text when literal: true; otherwise Rust regex (no look-around or backreferences)."}, "path": {"type": "string", "description": "File or directory to search; defaults to the working directory"}, "glob": {"type": "string", "maxLength": 4096, "description": "File path filter (e.g. **/*.rs); prefix with ! to exclude"}, "ignoreCase": {"type": "boolean", "description": "Match without regard to letter case"}, "literal": {"type": "boolean", "description": "Treat the pattern as literal text"}, "context": {"type": "integer", "minimum": 0, "maximum": 5, "description": "Context lines around each match (0-5, default 0)"}, "limit": {"type": "integer", "minimum": 1, "description": "Maximum matched lines to return (1-200, default 50)"}}),
                 &["pattern"],
             ),
-            Self::Todo => {
-                let id = json!({"type": "string", "description": "Item id from the todo list"});
-                let content = json!({"type": "string", "pattern": r"\S"});
-                let status = json!({"type": "string", "enum": ["pending", "in_progress", "blocked", "completed"]});
-                closed(
-                    TODO,
-                    "Record checkable completion criteria (observable end states, e.g. \"report.json exists and validates\") and verified facts needed after earlier context is folded. Survives rewrites verbatim. Update statuses as they change and leave accurate items as written. Add takes content and optional status (pending by default). Edit and status take id and content, status, or both. Remove takes id. Operations apply atomically in order and return the full list with ids; pass empty ops to read it. Examples: {\"ops\":[{\"op\":\"add\",\"content\":\"report.json exists and validates\"}]}, {\"ops\":[{\"op\":\"status\",\"id\":\"#1\",\"status\":\"completed\"}]}, {\"ops\":[{\"op\":\"remove\",\"id\":\"#1\"}]}.",
-                    json!({"ops": {"type": "array", "items": {"type": "object", "oneOf": [{"properties": {"op": {"const": "add"}, "content": content, "status": status}, "required": ["op", "content"], "additionalProperties": false}, {"properties": {"op": {"enum": ["edit", "status"]}, "id": id, "content": content, "status": status}, "required": ["op", "id"], "anyOf": [{"required": ["content"]}, {"required": ["status"]}], "additionalProperties": false}, {"properties": {"op": {"const": "remove"}, "id": id}, "required": ["op", "id"], "additionalProperties": false}]}}}),
-                    &["ops"],
-                )
-            }
+            Self::Todo => closed(
+                TODO,
+                r##"Record checkable completion criteria and verified facts that must survive context rewrites. Every ops item requires "op". Use add with content and optional status (default pending), edit or status with id and content or status or both, remove with id. Update only changed items. Operations apply atomically in order and return the list with ids. Read it with {"ops":[]}. Examples: {"ops":[{"op":"add","content":"report.json exists and validates"}]}, {"ops":[{"op":"status","id":"#1","status":"completed"}]}."##,
+                json!({"ops": {"type": "array", "items": {
+                    "type": "object",
+                    "properties": {
+                        "op": {"type": "string", "enum": ["add", "edit", "status", "remove"]},
+                        "id": {"type": "string", "description": "Item id from the todo list"},
+                        "content": {"type": "string", "pattern": r"\S"},
+                        "status": {"type": "string", "enum": ["pending", "in_progress", "blocked", "completed"]}
+                    },
+                    "required": ["op"],
+                    "additionalProperties": false,
+                    "oneOf": [
+                        {
+                            "properties": {"op": {"const": "add"}, "content": {}, "status": {}},
+                            "required": ["content"],
+                            "additionalProperties": false
+                        },
+                        {
+                            "properties": {"op": {"enum": ["edit", "status"]}},
+                            "required": ["id"],
+                            "anyOf": [{"required": ["content"]}, {"required": ["status"]}]
+                        },
+                        {
+                            "properties": {"op": {"const": "remove"}, "id": {}},
+                            "required": ["id"],
+                            "additionalProperties": false
+                        }
+                    ]
+                }}}),
+                &["ops"],
+            ),
             Self::Rewrite => obj_schema(
                 REWRITE,
                 "Fold earlier steps before this call behind a compaction marker while keeping prior user messages, your todo list, and your summary (as your own text, not an observation).",
@@ -591,7 +613,9 @@ pub(in crate::core_kernel::kernel) fn apply_todo(
             Some(_) => Err(ToolError::Input(OP_HINT.into())),
         };
         let (op, id, content) = (
-            str_opt(&mut o, "op")?,
+            str_opt(&mut o, "op")?.ok_or_else(|| ToolError::Input(
+                r##"missing `op` in a todo item. Use add, edit, status or remove, e.g. {"op":"add","content":"tests pass"} or {"op":"status","id":"#1","status":"completed"}"##.into(),
+            ))?,
             str_opt(&mut o, "id")?,
             str_opt(&mut o, "content")?,
         );
@@ -603,8 +627,8 @@ pub(in crate::core_kernel::kernel) fn apply_todo(
             })
             .transpose()?;
         ensure!(o.is_empty(), "{OP_HINT}");
-        match (op.as_deref(), id, content, status) {
-            (Some("add"), None, Some(c), s) => {
+        match (op.as_str(), id, content, status) {
+            ("add", None, Some(c), s) => {
                 last_id = last_id
                     .checked_add(1)
                     .ok_or_else(|| ToolError::Input("no todo ids available".into()))?;
@@ -614,7 +638,7 @@ pub(in crate::core_kernel::kernel) fn apply_todo(
                     status: s.unwrap_or(TodoStatus::Pending),
                 });
             }
-            (Some("edit" | "status"), Some(id), c, s) => {
+            ("edit" | "status", Some(id), c, s) => {
                 ensure!(
                     c.is_some() || s.is_some(),
                     "todo edit or status requires content or status; {OP_HINT}"
@@ -627,7 +651,7 @@ pub(in crate::core_kernel::kernel) fn apply_todo(
                     items[i].status = s;
                 }
             }
-            (Some("remove"), Some(id), None, None) => {
+            ("remove", Some(id), None, None) => {
                 items.remove(find(&items, &id)?);
             }
             _ => return Err(ToolError::Input(OP_HINT.into())),
@@ -712,6 +736,22 @@ mod tests {
     use super::*;
     use crate::tool::{PermissionModel, PermissionPlane, PermissionPolicy};
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn todo_items_advertise_the_operation_and_explain_missing_updates() {
+        let schema = todo_schema();
+        let item = &schema.input_schema["properties"]["ops"]["items"];
+        assert_eq!(item["required"], json!(["op"]));
+        assert_eq!(
+            item["properties"]["op"]["enum"],
+            json!(["add", "edit", "status", "remove"])
+        );
+        let error = apply_todo(json!({"ops":[{"id":"#1","status":"completed"}]}), &[], 0)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("missing `op`"), "{error}");
+        assert!(error.contains(r#""op":"status""#), "{error}");
+    }
 
     #[test]
     fn todo_ops_apply_and_validate() {

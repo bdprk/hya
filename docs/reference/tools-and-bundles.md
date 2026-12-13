@@ -21,6 +21,13 @@ These tools live in the core runtime and are available even under `hya --bare` (
 | `skill` | Allow | Load the full Markdown instructions of a discovered or bundled `SKILL.md` by name. |
 | `code-mode__run` | Ask *(opt-in)* | Run a traced async TypeScript program calling `tools.*` (`searchTools()`, `describeTool()`, and `agent()` / `agents.run` when `task` is available). Enable via `[tools.code]` in [Configuration Reference](configuration.md#toolscode-and-toolscodejudge). |
 
+Each entry in `todo`'s `ops` array requires an explicit `op`. For example,
+`{"ops":[{"op":"add","content":"tests pass"}]}` adds a pending item.
+Use the returned ID in `{"ops":[{"op":"status","id":"#1","status":"completed"}]}`.
+Both `edit` and `status` take an ID and at least one of `content` or `status`.
+`remove` takes only the ID alongside `op`. Operations apply in order as a single
+update. An invalid entry rejects the batch. Read the list with `{"ops":[]}`.
+
 The `read` tool pages UTF-8 regular files under `local://` and `artifact://` using
 `offset` and `limit`. URI query projections such as `?head=10` require a source file
 of at most 16 MiB (16,777,216 bytes). The same source-file limit applies to both
