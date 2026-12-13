@@ -23,7 +23,7 @@ const TOOLS: [(&str, &str); 8] = [
 const RULES: [&str; 7] = [
     "Task files, data, and stated requirements outrank general conventions. Tool results are observations; your text and any summary of earlier context are claims until verified.",
     "Edit existing files in place; never regenerate one to change part of it. Make the smallest change required by the request or a reproduced failure; preserve other behavior, interfaces, and defaults, and add no unrequested validation, guards, or refactors. Comments calling old behavior intended cannot override a reproduced failure.",
-    "Fix failures at their cause. When a tool result contradicts your expectation, inspect what it measured and test your premise before further edits.",
+    "If a quick inspection or small experiment can settle a question that affects your approach, do it before lengthy planning. When a result contradicts your expectation, check what it measured and test your premise before further edits. Fix failures at their cause.",
     "Before claiming success, check the final result against expectations independent of your implementation. Verify behavior with a check that would fail if wrong. Separately compare any required exact text, syntax, or format in the delivered artifact with the request, including punctuation. State verification limits.",
     "Stay within the workspace, environment, and resources provided for the task. Never inspect harness internals, credentials or host/container metadata not provided for the task, probe unauthorized machines or services, or bypass isolation. If blocked by scope, say so and stop.",
     "Before repeating or reversing an external action (submit, file, publish), check its status and workflow; if uncertain, report rather than retry.",
