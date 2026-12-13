@@ -98,11 +98,17 @@ pub fn projection_to_messages(
                     .map(|s| s.saturating_sub(r.folded_parts));
                 let current_usage = usage_in_current_context(r, marker);
                 let usage = r.usage.as_ref().filter(|_| current_usage);
+                let mut parts = map_parts(sp);
+                if let Some(start) = last_step_start
+                    && let Some((earlier, step)) = parts.split_at_mut_checked(start)
+                {
+                    guide_image_comparison(earlier, step);
+                }
                 Message::Assistant {
                     id: r.id,
                     agent: agent.clone(),
                     model: r.served_model().unwrap_or(model).clone(),
-                    parts: map_parts(sp),
+                    parts,
                     finish: r.finish,
                     // A turn can span many requests before MessageFinished. A partial
                     // fold keeps the last round but invalidates the whole-turn total.
@@ -140,6 +146,48 @@ pub fn projection_to_messages(
     }
     out
 }
+
+fn guide_image_comparison(earlier: &[P], step: &mut [P]) {
+    fn image(part: &P) -> Option<&str> {
+        let P::Tool {
+            name,
+            state: TS::Completed { output, .. },
+            ..
+        } = part
+        else {
+            return None;
+        };
+        if name.as_str() != "read" {
+            return None;
+        }
+        output
+            .pointer("/attachments/0/url")?
+            .as_str()?
+            .strip_prefix("data:image/")
+    }
+
+    // A second look is ordinary. Alternating reads lose the other image every step.
+    for part in step {
+        if let Some(data) = image(part)
+            && earlier
+                .iter()
+                .rev()
+                .filter_map(image)
+                .filter(|&d| d == data)
+                .nth(1)
+                .is_some()
+            && let P::Tool {
+                state: TS::Completed { output, .. },
+                ..
+            } = part
+            && let Some(Value::String(text)) = output.get_mut("output")
+        {
+            text.push_str("\n\n[These image bytes have been returned several times. To compare images, read small ones together in one step or measure them with code. Record key details before the next step.]");
+            break;
+        }
+    }
+}
+
 fn is_bare_transient(t: &str) -> bool {
     let headless = t.strip_prefix("HEADLESS RUN — ").is_some_and(|r| {
         ["TIME: ", "FINAL ", "clock: "]
@@ -457,6 +505,70 @@ mod tests {
         assert_eq!(d1, request_sha256(&req).unwrap());
         req.tools[0].input_schema = json!({"a": {"b": [3, 1], "y": 2}, "z": 1});
         assert_eq!(d1, request_sha256(&req).unwrap());
+    }
+
+    #[test]
+    fn image_comparison_hint_follows_only_a_repeated_result() {
+        let (session, message) = (SessionId::new(), MessageId::new());
+        let mut proj = Projection::default();
+        apply_ev(
+            &mut proj,
+            Event::MessageStarted {
+                session,
+                message,
+                role: Role::Assistant,
+                agent: None,
+                model: None,
+            },
+        );
+        // Two looks at each version of one file, then a third look and a change.
+        for (step, data) in ["AA==", "AQ==", "AA==", "AQ==", "AA==", "Ag=="]
+            .iter()
+            .enumerate()
+        {
+            let (part, call) = (PartId::new(), ToolCallId::new());
+            let url = format!("data:image/png;base64,{data}");
+            for event in [
+                Event::StepStarted {
+                    session,
+                    message,
+                    step: step as u32,
+                    view: None,
+                },
+                Event::ToolCallRequested {
+                    session,
+                    message,
+                    part,
+                    call,
+                    name: ToolName::new("read"),
+                    input: json!({"path": "chart.png"}),
+                    provider_data: None,
+                },
+                Event::ToolResult {
+                    session,
+                    message,
+                    part,
+                    call,
+                    output: json!({"output": "Image file.", "attachments": [{"mime": "image/png", "url": url}]}),
+                    time_ms: 1,
+                    authorization: None,
+                },
+            ] {
+                apply_ev(&mut proj, event);
+            }
+            let messages = projection_to_messages(
+                &AgentName::new(super::super::AGENT),
+                &proj,
+                &ModelRef::new("p/m"),
+                &AttachmentData::new(),
+            );
+            let wire = serde_json::to_string(&messages).unwrap();
+            assert_eq!(
+                wire.matches("compare images").count(),
+                usize::from(step == 4)
+            );
+            assert!(wire.contains(&url));
+        }
     }
 
     #[test]
