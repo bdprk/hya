@@ -100,11 +100,7 @@ pub fn projection_to_messages(
                     .map(|s| s.saturating_sub(r.folded_parts));
                 let current_usage = usage_in_current_context(r, marker);
                 let usage = r.usage.as_ref().filter(|_| current_usage);
-                let mut parts = map_parts(sp);
-                let start = last_step_start.unwrap_or(parts.len());
-                if let Some((earlier, step)) = parts.split_at_mut_checked(start) {
-                    prepare_read_images(earlier, step);
-                }
+                let parts = map_step_parts(sp, last_step_start.unwrap_or(sp.len()));
                 Message::Assistant {
                     id: r.id,
                     agent: agent.clone(),
@@ -148,63 +144,26 @@ pub fn projection_to_messages(
     out
 }
 
-fn prepare_read_images(earlier: &mut [P], step: &mut [P]) {
-    fn image(part: &P) -> Option<&str> {
-        let P::Tool {
-            name,
-            state: TS::Completed { output, .. },
-            ..
-        } = part
-        else {
-            return None;
-        };
-        if name.as_str() != "read" {
-            return None;
-        }
-        let [file] = output.get("attachments")?.as_array()?.as_slice() else {
-            return None;
-        };
-        file.get("url")?.as_str()?.strip_prefix("data:image/")
+fn read_image(part: &PP) -> Option<(&str, &Value)> {
+    let PP::Tool {
+        name,
+        state: TS::Completed { output, .. },
+        eviction_notice: None,
+        ..
+    } = part
+    else {
+        return None;
+    };
+    if name.as_str() != "read" {
+        return None;
     }
-
-    // A second look is ordinary. Alternating reads lose the other image every step.
-    for part in step {
-        if let Some(data) = image(part)
-            && earlier
-                .iter()
-                .rev()
-                .filter_map(image)
-                .filter(|&d| d == data)
-                .nth(1)
-                .is_some()
-            && let P::Tool {
-                state: TS::Completed { output, .. },
-                ..
-            } = part
-            && let Some(Value::String(text)) = output.get_mut("output")
-        {
-            text.push_str("\n\n[These image bytes have been returned several times. To compare images, read small ones together in one step or measure them with code. Record key details before the next step.]");
-            break;
-        }
-    }
-
-    // The provider only shows this step's images. Keep old bytes in the projection,
-    // outside request hashing and the provider RPC.
-    for part in earlier {
-        if image(part).is_some()
-            && let P::Tool {
-                state: TS::Completed { output, .. },
-                ..
-            } = part
-            && let Some(result) = output.as_object_mut()
-            && let Some(Value::String(text)) = result.get_mut("output")
-        {
-            text.push_str(
-                "\n\n[Earlier image omitted. Use your observations or inspect the file with code.]",
-            );
-            result.remove("attachments");
-        }
-    }
+    let [file] = output.get("attachments")?.as_array()?.as_slice() else {
+        return None;
+    };
+    Some((
+        file.get("url")?.as_str()?.strip_prefix("data:image/")?,
+        output,
+    ))
 }
 
 fn is_bare_transient(t: &str) -> bool {
@@ -325,9 +284,47 @@ fn user_parts(m: &MessageProjection, att: &AttachmentData) -> Vec<P> {
     parts
 }
 pub fn map_parts(parts: &[PP]) -> Vec<P> {
+    map_step_parts(parts, 0)
+}
+
+fn map_step_parts(parts: &[PP], start: usize) -> Vec<P> {
+    let mut guided = false;
+    let mut read_output = |index: usize| {
+        let (data, output) = read_image(&parts[index])?;
+        let fields = output.as_object()?;
+        let text = fields.get("output")?.as_str()?;
+        let note = if index < start {
+            "Earlier image omitted. Use your observations or inspect the file with code."
+        } else if !guided
+            && parts[..start]
+                .iter()
+                .rev()
+                .filter_map(read_image)
+                .filter(|&(url, _)| url == data)
+                .nth(1)
+                .is_some()
+        {
+            guided = true;
+            "These image bytes have been returned several times. To compare images, read small ones together in one step or measure them with code. Record key details before the next step."
+        } else {
+            return None;
+        };
+        // Omit expired attachments before cloning. A long turn can hold many MiB.
+        let mut kept: serde_json::Map<_, _> = fields
+            .iter()
+            .filter(|(k, _)| index >= start || k.as_str() != "attachments")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        kept.insert(
+            "output".into(),
+            Value::String(format!("{text}\n\n[{note}]")),
+        );
+        Some(Value::Object(kept))
+    };
     parts
         .iter()
-        .map(|p| match p {
+        .enumerate()
+        .map(|(index, p)| match p {
             PP::Text { id, text } => P::Text {
                 id: *id,
                 text: text.clone(),
@@ -350,10 +347,21 @@ pub fn map_parts(parts: &[PP]) -> Vec<P> {
                 eviction_notice,
                 provider_data,
             } => {
-                let mut state = state.clone();
-                if let (TS::Completed { output, .. }, Some(n)) = (&mut state, eviction_notice) {
-                    *output = Value::String(n.clone());
-                }
+                let state = match state {
+                    TS::Completed {
+                        input,
+                        output,
+                        time_ms,
+                    } => TS::Completed {
+                        input: input.clone(),
+                        output: match eviction_notice {
+                            Some(n) => Value::String(n.clone()),
+                            None => read_output(index).unwrap_or_else(|| output.clone()),
+                        },
+                        time_ms: *time_ms,
+                    },
+                    _ => state.clone(),
+                };
                 P::Tool {
                     id: *id,
                     call_id: *call,
@@ -598,6 +606,21 @@ mod tests {
             let stored = serde_json::to_string(&proj.session.messages).unwrap();
             assert_eq!(stored.matches("data:image/").count(), step + 1);
         }
+
+        // The first look has been evicted. The fifth read is now only the second
+        // visible occurrence of the original image.
+        let mut parts = proj.session.messages[0].parts[..5].to_vec();
+        let PP::Tool {
+            eviction_notice, ..
+        } = &mut parts[0]
+        else {
+            unreachable!()
+        };
+        *eviction_notice = Some("result evicted".into());
+        let wire = serde_json::to_string(&map_step_parts(&parts, 4)).unwrap();
+        assert!(wire.contains("result evicted"));
+        assert!(!wire.contains("compare images"));
+        assert_eq!(wire.matches("data:image/").count(), 1);
     }
 
     #[test]
