@@ -230,15 +230,17 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
             json!({"title": command, "exit_code": null, "output": output, "metadata": meta})
         }
         GroupOutcome::Stopped => {
-            let note = if limit < requested {
-                format!(
-                    "The command timed out after {limit:?} because the run's time budget capped the timeout. Bash killed its process group and closed the capture pipe."
-                )
+            let reason = if limit < requested {
+                " because the run's time budget capped the timeout"
             } else {
-                format!(
-                    "The command timed out after {limit:?}. Bash killed its process group and closed the capture pipe. If the command needs longer, rerun it with a larger explicit `timeout` in seconds."
-                )
+                ""
             };
+            let mut note = format!(
+                "The command timed out after {limit:?}{reason}. Bash killed its process group and closed the capture pipe. Check for partial changes before using the result or retrying."
+            );
+            if limit == requested {
+                note.push_str(" If safe to retry, allow more time with a larger explicit `timeout` in seconds.");
+            }
             meta["timedOut"] = json!(true);
             json!({"title": command, "exit_code": null, "output": fmt_out(output, &format!("stopped: {note}")), "timed_out": note, "metadata": meta})
         }

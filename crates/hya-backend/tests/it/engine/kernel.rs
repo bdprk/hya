@@ -2570,7 +2570,9 @@ fn assert_bash_timeout(result: &Value, waited: &str, budget_capped: bool) {
         "{note}"
     );
     assert!(note.contains("killed its process group"), "{note}");
+    assert!(note.contains("partial changes"), "{note}");
     if budget_capped {
+        assert!(!note.contains("larger explicit"), "{note}");
         assert!(
             note.contains("the run's time budget capped the timeout"),
             "{note}"

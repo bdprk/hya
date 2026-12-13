@@ -43,7 +43,8 @@ The built-in `bash` tool defaults to a 120-second timeout. To allow a longer com
 `timeout` explicitly in seconds (an integer from 1 to 86,400), for example
 `{"command":"cargo test","timeout":600}`. When the timeout expires, Bash kills the
 command's process group, closes the capture pipe, and returns the stdout and stderr
-captured so far with a timeout message. In tool results, `exit_code` is `null`,
+captured so far with a timeout message. The command may have made partial changes.
+Check the affected state before relying on the result or retrying. In tool results, `exit_code` is `null`,
 `timed_out` contains the explanation, and `metadata.timedOut` is `true`. Results
 above 12,000 bytes show the first 4,000 and last 8,000 bytes with an omitted-byte
 count and a path to the full output in `.hya/tool-output/`. Bash removes these
