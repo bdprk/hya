@@ -1387,21 +1387,23 @@ fn copy_skill_entry_pinned(
             }
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let stage = StageDirAt::create_in(&target.parent_fd)?;
             mkdirat_checked(&stage.fd, c"new", 0o755)?;
             let new_fd = openat_dir_nofollow(&stage.fd, c"new")?;
             copy_dir_bounded_exclusive_at(&canon_src, &canon_src, &new_fd)?;
             drop(new_fd);
-            match renameat2_noreplace_at(&stage.fd, c"new", &target.parent_fd, &target.leaf) {
+            match rename_noreplace_at(&stage.fd, c"new", &target.parent_fd, &target.leaf) {
                 Ok(()) => return Ok(SkillInstallOutcome::Installed),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     return Ok(SkillInstallOutcome::AlreadyExists);
                 }
                 Err(e)
-                    if e.raw_os_error() == Some(libc::ENOSYS)
-                        || e.raw_os_error() == Some(libc::EINVAL) =>
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ENOSYS | libc::EINVAL | libc::ENOTSUP)
+                    ) =>
                 {
                     drop(stage);
                     // Fall through to atomic mkdir + exclusive file population below.
@@ -2046,13 +2048,14 @@ fn renameat_checked(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn renameat2_noreplace_at(
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_noreplace_at(
     old_dir: &OwnedFd,
     old_name: &CStr,
     new_dir: &OwnedFd,
     new_name: &CStr,
 ) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
     // SAFETY: valid open dir fds and NUL-terminated single-component names.
     let rc = unsafe {
         libc::syscall(
@@ -2062,6 +2065,17 @@ fn renameat2_noreplace_at(
             new_dir.as_raw_fd(),
             new_name.as_ptr(),
             libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    // SAFETY: valid open dir fds and NUL-terminated single-component names.
+    let rc = unsafe {
+        libc::renameatx_np(
+            old_dir.as_raw_fd(),
+            old_name.as_ptr(),
+            new_dir.as_raw_fd(),
+            new_name.as_ptr(),
+            libc::RENAME_EXCL,
         )
     };
     if rc == 0 {
@@ -2837,6 +2851,28 @@ experimental_bearer_token = "sk-new-endpoint-secret"
                 "concurrent skill\n"
             );
         }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn skill_publish_preserves_a_directory_created_after_staging() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dst = root.path().join("skill");
+        let target = pin_target_direct(&dst)?;
+        let stage = StageDirAt::create_in(&target.parent_fd)?;
+        mkdirat_checked(&stage.fd, c"new", 0o755)?;
+        let publish = || rename_noreplace_at(&stage.fd, c"new", &target.parent_fd, &target.leaf);
+
+        // A regular rename could silently replace an empty directory.
+        fs::create_dir(&dst)?;
+        let original = fs::metadata(&dst)?.ino();
+        assert!(matches!(publish(), Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists));
+        assert_eq!(fs::metadata(&dst)?.ino(), original);
+        let staged = lstat_at(&stage.fd, c"new")?.st_ino;
+        fs::remove_dir(&dst)?;
+        publish()?;
+        assert_eq!(fs::metadata(&dst)?.ino(), staged);
         Ok(())
     }
 

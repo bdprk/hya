@@ -152,18 +152,18 @@ fn round3(v: f64) -> f64 {
 }
 
 fn read_rss_mib() -> f64 {
-    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage initializes the entire structure on success.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
         return 0.0;
-    };
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmHWM:")
-            && let Some(kb) = rest.split_whitespace().next()
-            && let Ok(val) = kb.parse::<f64>()
-        {
-            return val / 1024.0;
-        }
     }
-    0.0
+    // Darwin reports bytes, Linux reports KiB.
+    let units = if cfg!(target_os = "macos") {
+        1048576.0
+    } else {
+        1024.0
+    };
+    unsafe { usage.assume_init().ru_maxrss as f64 / units }
 }
 
 fn wal_bytes(db_path: &std::path::Path) -> u64 {

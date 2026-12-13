@@ -256,7 +256,7 @@ fn parse(raw: &str) -> anyhow::Result<PermissionsFile> {
     Ok(f)
 }
 
-fn read(path: &Path) -> anyhow::Result<(Option<fs::Metadata>, String)> {
+pub(super) fn read(path: &Path) -> anyhow::Result<(Option<fs::Metadata>, String)> {
     use std::io::Read as _;
     let mut f = match fs::File::open(path) {
         Ok(f) => f,
@@ -502,7 +502,7 @@ pub struct PermissionsStore {
     state: Mutex<(Option<Stamp>, Arc<PermissionsFile>, Option<String>)>,
 }
 
-fn parse_validated(
+pub(super) fn parse_validated(
     raw: &str,
     path: &Path,
     preset: Option<&str>,
@@ -522,6 +522,9 @@ impl PermissionsStore {
     }
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+    pub(super) fn preset(&self) -> Option<&str> {
+        self.preset.as_deref()
     }
     pub fn open(path: PathBuf) -> anyhow::Result<Self> {
         Self::with_preset(path, None)
@@ -592,8 +595,17 @@ fn edit(
     f: impl FnOnce(&mut DocumentMut) -> anyhow::Result<bool>,
 ) -> anyhow::Result<(PathBuf, bool)> {
     let path = path_for_config(cfg)?;
-    let _l = lock_for(&path)?;
-    let (_, raw) = read(&path)?;
+    let changed = edit_at(&path, f, |_| Ok(()))?;
+    Ok((path, changed))
+}
+
+pub(super) fn edit_at(
+    path: &Path,
+    f: impl FnOnce(&mut DocumentMut) -> anyhow::Result<bool>,
+    check: impl FnOnce(&PermissionsFile) -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    let _l = lock_for(path)?;
+    let (_, raw) = read(path)?;
     validate(&parse(&raw)?)?;
     let mut doc: DocumentMut = raw
         .parse()
@@ -601,10 +613,12 @@ fn edit(
     let changed = f(&mut doc)?;
     if changed {
         let s = doc.to_string();
-        validate(&parse(&s)?)?;
-        atomic_replace(&path, &s, None)?;
+        let candidate = parse(&s)?;
+        validate(&candidate)?;
+        check(&candidate)?;
+        atomic_replace(path, &s, None)?;
     }
-    Ok((path, changed))
+    Ok(changed)
 }
 
 fn ensure_child<'a>(

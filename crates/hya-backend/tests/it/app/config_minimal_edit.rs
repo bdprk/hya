@@ -5,6 +5,7 @@ use hya_backend::app::config::{
     ModelEntryOverride, ensure_oauth_provider, remove_model_entry, set_model_entry,
     upsert_provider_entry,
 };
+use hya_backend::app::provider_kinds::ProviderKinds;
 use hya_backend::engine::AgentOrigin;
 use hya_native_v3_wire::domain::ModelRef;
 
@@ -46,7 +47,14 @@ models = [
 "#;
     std::fs::write(&models_path, models)?;
     std::fs::write(&path, original)?;
-    upsert_provider_entry(&path, "gw", "openai", "https://new.example")?;
+    upsert_provider_entry(
+        &path,
+        "gw",
+        "openai",
+        "https://new.example",
+        None,
+        &ProviderKinds::core(),
+    )?;
     set_model_entry(
         &path,
         "gw",
@@ -85,8 +93,16 @@ models = [
 fn concurrent_agent_and_provider_edits_update_their_respective_files() -> anyhow::Result<()> {
     let path = config_path()?;
     std::thread::scope(|scope| {
-        let provider =
-            scope.spawn(|| upsert_provider_entry(&path, "gw", "openai", "https://gw.example"));
+        let provider = scope.spawn(|| {
+            upsert_provider_entry(
+                &path,
+                "gw",
+                "openai",
+                "https://gw.example",
+                None,
+                &ProviderKinds::core(),
+            )
+        });
         let agent = scope.spawn(|| {
             AgentModelConfigFiles::new(path.clone()).set_model(
                 AgentOrigin::Builtin,
@@ -155,5 +171,71 @@ models = ["claude-sonnet-4-6"]
         path.parent()
             .ok_or_else(|| anyhow::anyhow!("missing fixture directory"))?,
     )?;
+    Ok(())
+}
+
+#[test]
+fn upsert_provider_writes_keeps_and_removes_proxy() -> anyhow::Result<()> {
+    let path = config_path()?;
+    let models_path = path.with_file_name("models.toml");
+    let proxy_line = |t: &str| {
+        t.lines()
+            .find(|l| l.starts_with("proxy"))
+            .map(str::to_owned)
+    };
+    upsert_provider_entry(
+        &path,
+        "gw",
+        "openai",
+        "https://gw.example",
+        Some("http://127.0.0.1:7890"),
+        &ProviderKinds::core(),
+    )?;
+    assert_eq!(
+        proxy_line(&std::fs::read_to_string(&models_path)?).as_deref(),
+        Some("proxy = \"http://127.0.0.1:7890\"")
+    );
+    // Absent leaves the key alone, even when the rest of the entry changes.
+    upsert_provider_entry(
+        &path,
+        "gw",
+        "openai",
+        "https://gw2.example",
+        None,
+        &ProviderKinds::core(),
+    )?;
+    let kept = std::fs::read_to_string(&models_path)?;
+    assert!(kept.contains("gw2.example"));
+    assert!(proxy_line(&kept).is_some(), "{kept}");
+    // Empty removes it.
+    upsert_provider_entry(
+        &path,
+        "gw",
+        "openai",
+        "https://gw2.example",
+        Some(""),
+        &ProviderKinds::core(),
+    )?;
+    assert_eq!(proxy_line(&std::fs::read_to_string(&models_path)?), None);
+    std::fs::remove_dir_all(
+        path.parent()
+            .ok_or_else(|| anyhow::anyhow!("missing fixture directory"))?,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn an_empty_base_url_leaves_the_entry_without_one() -> anyhow::Result<()> {
+    let path = config_path()?;
+    std::fs::write(&path, "schema_version = 3\n")?;
+    let models_path = path.with_file_name("models.toml");
+    std::fs::write(
+        &models_path,
+        "schema_version = 1\n\n[providers.agy]\nkind = \"agy\"\nbase_url = \"http://agy.invalid\"\nmodels = []\n",
+    )?;
+    upsert_provider_entry(&path, "agy", "agy", "", None, &ProviderKinds::core())?;
+    let models = std::fs::read_to_string(&models_path)?;
+    assert!(!models.contains("base_url"), "{models}");
+    assert!(models.contains("kind = \"agy\""), "{models}");
     Ok(())
 }

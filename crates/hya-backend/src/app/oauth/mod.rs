@@ -12,8 +12,8 @@ use crate::app::config::{self};
 use crate::app::provider_kinds::ProviderKinds;
 pub(crate) use crate::provider::OAuthError;
 use crate::provider::{
-    OAuthCredential, OAuthHttpClient, OAuthLoginRequest, ProviderAuthFlow, ReqwestOAuthHttpClient,
-    SecretString,
+    ExposeSecret, OAuthCredential, OAuthHttpClient, OAuthLoginRequest, ProviderAuthFlow,
+    ReqwestOAuthHttpClient, SecretString,
 };
 
 const DEFAULT_SKEW: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
@@ -25,6 +25,17 @@ fn default_oauth_http() -> Result<Arc<dyn OAuthHttpClient>, OAuthError> {
     }
     let built: Arc<dyn OAuthHttpClient> = Arc::new(ReqwestOAuthHttpClient::new()?);
     Ok(Arc::clone(CLIENT.get_or_init(|| built)))
+}
+
+/// The HTTP client for a provider's OAuth calls: the shared one, or one that
+/// sends through the provider's `proxy`.
+///
+/// * `proxy` - the provider's `proxy` URL.
+fn oauth_http(proxy: Option<&str>) -> Result<Arc<dyn OAuthHttpClient>, OAuthError> {
+    match proxy {
+        None => default_oauth_http(),
+        Some(p) => Ok(Arc::new(ReqwestOAuthHttpClient::with_proxy(Some(p))?)),
+    }
 }
 
 pub(crate) fn decode_jwt_payload(token: &str) -> Option<serde_json::Value> {
@@ -71,9 +82,16 @@ pub(crate) struct OAuthLoginOptions {
     pub browser: Option<bool>,
     pub model: Option<String>,
     pub base_url: Option<String>,
+    /// `http(s)://` proxy for the sign-in's HTTP; written to the provider's
+    /// `models.toml` entry. `None` uses the entry's own `proxy`, if any.
+    /// Secret because the URL may carry credentials.
+    pub proxy: Option<SecretString>,
     pub auth_dir: Option<PathBuf>,
     pub config_path: Option<PathBuf>,
     pub timeout: Duration,
+    /// Shows the flow's steps to the person: the terminal for the CLI, the
+    /// API client for the server.
+    pub interaction: Arc<dyn crate::provider::login::LoginInteraction>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OAuthLoginResult {
@@ -109,6 +127,14 @@ pub(crate) async fn login(
     opts: OAuthLoginOptions,
     kinds: &ProviderKinds,
 ) -> Result<OAuthLoginResult, OAuthError> {
+    login_if_active(opts, kinds, || true).await
+}
+
+pub(super) async fn login_if_active(
+    opts: OAuthLoginOptions,
+    kinds: &ProviderKinds,
+    begin_save: impl FnOnce() -> bool,
+) -> Result<OAuthLoginResult, OAuthError> {
     let p = opts.provider.trim();
     if p.is_empty() {
         return Err(OAuthError::Protocol(
@@ -123,6 +149,20 @@ pub(crate) async fn login(
     if let Some(ref url) = opts.base_url {
         config::validate_base_url(url).map_err(OAuthError::Config)?;
     }
+    let config_error = |e: anyhow::Error| OAuthError::Config(format!("{e:#}"));
+    let config_path = opts
+        .config_path
+        .clone()
+        .unwrap_or_else(config::expected_config_path);
+    // The sign-in's own HTTP goes through the proxy being saved, or else
+    // through the one the provider's entry already has.
+    let new_proxy =
+        config::validated_proxy(p, opts.proxy.as_ref().map(|s| s.expose_secret().as_str()))
+            .map_err(config_error)?;
+    let proxy = match &new_proxy {
+        Some(px) => Some(px.clone()),
+        None => config::configured_proxy(&config_path, p).map_err(config_error)?,
+    };
     let Some(crate::provider::OAuthKind { protocol, flow }) = kinds.oauth_kind(&opts.oauth_type)
     else {
         let sup = kinds.oauth_types().collect::<Vec<_>>().join(", ");
@@ -193,8 +233,9 @@ pub(crate) async fn login(
         loopback: opts.loopback,
         browser: opts.browser,
         timeout: opts.timeout,
+        interaction: Arc::clone(&opts.interaction),
     };
-    let cred = flow.login(req, default_oauth_http()?).await?;
+    let cred = flow.login(req, oauth_http(proxy.as_deref())?).await?;
     if let (Some(account), Some(was)) = (selected.as_ref(), identity) {
         let now = crate::app::auth::account_identity(&cred);
         if now.as_ref() != Some(&was) {
@@ -211,11 +252,17 @@ pub(crate) async fn login(
         .base_url
         .clone()
         .unwrap_or_else(|| flow.default_base_url().into());
-    let config_path = opts
-        .config_path
-        .unwrap_or_else(config::expected_config_path);
-    let (provider_config, saved) =
-        config::with_oauth_provider(&config_path, p, &kind, &base_url, |provider, pending| {
+    if !begin_save() {
+        return Err(OAuthError::Protocol("the sign-in was cancelled".into()));
+    }
+    let (provider_config, saved) = config::with_oauth_provider(
+        &config_path,
+        kinds,
+        p,
+        &kind,
+        &base_url,
+        new_proxy.as_deref(),
+        |provider, pending| {
             let normalized = |url: &str| reqwest::Url::parse(url.trim_end_matches('/')).ok();
             let login_url = normalized(&base_url);
             let needs_fallback = opts.base_url.is_none()
@@ -238,7 +285,8 @@ pub(crate) async fn login(
                 needs_fallback.then_some(&base_url),
                 pending.map(|file| (provider.path.as_path(), file)),
             )
-        })?;
+        },
+    )?;
     if let Some(k) = provider_config.kind.filter(|k| *k != kind) {
         eprintln!(
             "hya: provider `{p}` in models.toml has kind `{k}`; OAuth login uses `{kind}`. The provider entry was left unchanged"
@@ -262,6 +310,7 @@ pub(crate) async fn login(
         &base_url,
         rc,
         &headers,
+        provider_config.proxy.as_deref(),
     )
     .await
     {
@@ -295,8 +344,15 @@ pub(crate) async fn logout(
     account: AccountLogout<'_>,
     forget: bool,
     kinds: Option<&ProviderKinds>,
+    config_path: &std::path::Path,
+    provider: &str,
 ) -> std::io::Result<Option<&'static str>> {
-    logout_with_http(account, forget, kinds, default_oauth_http).await
+    logout_with_http(account, forget, kinds, || {
+        let proxy = config::configured_proxy(config_path, provider)
+            .map_err(|e| OAuthError::Config(e.to_string()))?;
+        oauth_http(proxy.as_deref())
+    })
+    .await
 }
 
 pub(crate) async fn logout_with_http(
@@ -373,7 +429,7 @@ pub(crate) async fn ensure_token(
     flow: &dyn ProviderAuthFlow,
     stale: Option<&str>,
 ) -> Result<SecretString, OAuthError> {
-    ensure_token_for(auth, p, None, flow, stale).await
+    ensure_token_for(auth, p, None, flow, stale, None).await
 }
 
 pub(crate) async fn ensure_token_for(
@@ -382,6 +438,7 @@ pub(crate) async fn ensure_token_for(
     account_ref: Option<&str>,
     flow: &dyn ProviderAuthFlow,
     stale: Option<&str>,
+    proxy: Option<&str>,
 ) -> Result<SecretString, OAuthError> {
     let exp = flow.oauth_type();
     let initial = match auth.credential_for(p, account_ref, stale.is_some())? {
@@ -416,7 +473,7 @@ pub(crate) async fn ensure_token_for(
     if !needs_refresh {
         return Ok(SecretString::new(oauth.access_token.clone()));
     }
-    let outcome = match flow.refresh(oauth, default_oauth_http()?).await {
+    let outcome = match flow.refresh(oauth, oauth_http(proxy)?).await {
         Ok(mut c) => {
             verify_type(p, exp, &c.oauth_type)?;
             if c.account_id.is_none() {
@@ -638,9 +695,11 @@ mod tests {
             browser: Some(false),
             model: None,
             base_url: None,
+            proxy: None,
             auth_dir: Some(dir.into()),
             config_path: Some(dir.join("config.toml")),
             timeout: Duration::from_secs(1),
+            interaction: std::sync::Arc::new(crate::provider::login::TerminalLoginInteraction),
         };
         (kinds, opts)
     }
@@ -785,6 +844,119 @@ base_url = "https://configured.invalid/v1"
         }
     }
 
+    /// A sign-in flow that records the proxy of the HTTP client it is given.
+    struct SpyFlow(Arc<std::sync::Mutex<Vec<Option<String>>>>);
+
+    impl ProviderAuthFlow for SpyFlow {
+        fn oauth_type(&self) -> &'static str {
+            "flow"
+        }
+        fn default_base_url(&self) -> &'static str {
+            "https://api.openai.com/v1"
+        }
+        fn default_model(&self) -> &'static str {
+            "model"
+        }
+        fn supports_revoke(&self) -> bool {
+            true
+        }
+        fn revoke<'a>(
+            &'a self,
+            _: &'a OAuthCredential,
+            http: Arc<dyn OAuthHttpClient>,
+        ) -> futures::future::BoxFuture<'a, Result<(), OAuthError>> {
+            self.0.lock().unwrap().push(http.proxy().map(str::to_owned));
+            Box::pin(async { Ok(()) })
+        }
+        fn login(
+            &self,
+            _request: OAuthLoginRequest,
+            http: Arc<dyn OAuthHttpClient>,
+        ) -> futures::future::BoxFuture<'static, Result<OAuthCredential, OAuthError>> {
+            self.0.lock().unwrap().push(http.proxy().map(str::to_owned));
+            Box::pin(async { Ok(DummyFlow.credential("other-account")) })
+        }
+        fn refresh(
+            &self,
+            _cred: &OAuthCredential,
+            _http: Arc<dyn OAuthHttpClient>,
+        ) -> futures::future::BoxFuture<'static, Result<OAuthCredential, OAuthError>> {
+            Box::pin(async { Err(OAuthError::Protocol("unused".into())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn login_uses_saves_and_reuses_the_provider_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut kinds = ProviderKinds::core();
+        kinds
+            .register(
+                "test",
+                ProviderKindEntry {
+                    protocol: Arc::new(DummyFlow),
+                    auth_flow: Some(Arc::new(SpyFlow(Arc::clone(&seen)))),
+                },
+            )
+            .unwrap();
+        let models_path = dir.path().join("models.toml");
+        let proxy = "http://127.0.0.1:9";
+
+        // A proxy given to the sign-in drives its HTTP and lands in models.toml.
+        let (_, mut opts) = login_fixture(dir.path(), "oauth-test");
+        opts.proxy = Some(SecretString::new(proxy.into()));
+        login(opts, &kinds).await.unwrap();
+        let written = std::fs::read_to_string(&models_path).unwrap();
+        assert!(
+            written.contains(&format!("proxy = \"{proxy}\"")),
+            "{written}"
+        );
+
+        // Without one, the entry's own proxy applies.
+        let (_, opts) = login_fixture(dir.path(), "oauth-test");
+        let saved = login(opts, &kinds).await.unwrap();
+        let store = JsonFileCredentialStore::new(saved.auth_path);
+        let account = store
+            .begin_logout("oauth-test", saved.account)
+            .unwrap()
+            .unwrap();
+        let warning = logout(
+            account,
+            false,
+            Some(&kinds),
+            &dir.path().join("config.toml"),
+            "oauth-test",
+        )
+        .await
+        .unwrap();
+        assert!(warning.is_none());
+        assert_eq!(*seen.lock().unwrap(), vec![Some(proxy.to_owned()); 3]);
+
+        // Another scheme is refused before any HTTP and changes nothing.
+        let (_, mut opts) = login_fixture(dir.path(), "oauth-test");
+        opts.proxy = Some(SecretString::new("socks5://127.0.0.1:1080".into()));
+        let err = login(opts, &kinds).await.unwrap_err();
+        assert!(
+            matches!(err, OAuthError::Config(ref m) if m.contains("proxy")),
+            "{err}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        assert_eq!(std::fs::read_to_string(&models_path).unwrap(), written);
+    }
+
+    #[tokio::test]
+    async fn an_unloaded_bundle_without_an_endpoint_does_not_block_other_logins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.toml");
+        let before = "schema_version = 1\n[providers.offline]\nkind = 'unloaded-cli'\n";
+        std::fs::write(&path, before).unwrap();
+        let (kinds, opts) = login_fixture(dir.path(), "oauth-test");
+        login(opts, &kinds).await.unwrap();
+        let written = std::fs::read_to_string(path).unwrap();
+        assert!(written.contains("[providers.oauth-test]"));
+        assert!(written.contains("kind = 'unloaded-cli'"));
+    }
+
     #[tokio::test]
     async fn invalid_or_rejected_login_preflight_leaves_models_and_auth_unchanged() {
         // 1. Duplicate label & mismatched selected account identity leave existing auth & models unchanged.
@@ -839,6 +1011,10 @@ base_url = "https://configured.invalid/v1"
             ("schema_version = 1\n[providers.oauth-test\n", false),
             (
                 "schema_version = 1\n[providers.oauth-test]\nkind = 'test-oauth'\n",
+                true,
+            ),
+            (
+                "schema_version = 1\n[providers.other]\nkind = 'test-oauth'\n",
                 true,
             ),
         ] {

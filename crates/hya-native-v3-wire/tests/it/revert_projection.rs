@@ -63,7 +63,7 @@ fn stored(hash: &str) -> FileState {
 fn files_changed_observed_compat_and_file_revision() {
     let old: FileChange =
         serde_json::from_str(r#"{"path":"/w/a.txt","before":{"kind":"absent"}}"#).expect("old");
-    assert!(!old.observed);
+    assert!(!old.observed && !old.pinned);
 
     let session = SessionId::new();
     let mut seq = 0;
@@ -101,6 +101,7 @@ fn files_changed_observed_compat_and_file_revision() {
                 path: "/w/a.txt".into(),
                 before: FileState::Absent,
                 observed: false,
+                pinned: true,
             }],
         },
     ));
@@ -116,6 +117,7 @@ fn files_changed_observed_compat_and_file_revision() {
     assert_eq!(p.session.file_revision, 3);
     let fc = &p.session.messages.last().expect("assistant").file_changes;
     assert_eq!(fc.len(), 1);
+    assert!(fc[0].pinned);
     assert_eq!(
         (fc[0].call, fc[0].path.as_str(), &fc[0].before),
         (Some(call), "/w/a.txt", &FileState::Absent)
@@ -136,6 +138,7 @@ fn revert_unrevert_and_commit_lifecycle() {
         restored: FileState::Absent,
         saved: stored("h1"),
         observed: false,
+        pinned: false,
         error: None,
     }];
     seq += 1;
@@ -203,6 +206,7 @@ fn nested_revert_extends_hidden_and_preserves_first_saved() {
                 restored: stored("before-two"),
                 saved: stored("head"),
                 observed: false,
+                pinned: true,
                 error: None,
             }],
         },
@@ -219,6 +223,7 @@ fn nested_revert_extends_hidden_and_preserves_first_saved() {
                     restored: FileState::Absent,
                     saved: stored("before-two"),
                     observed: false,
+                    pinned: false,
                     error: None,
                 },
                 FileRestore {
@@ -226,6 +231,7 @@ fn nested_revert_extends_hidden_and_preserves_first_saved() {
                     restored: FileState::Absent,
                     saved: stored("b"),
                     observed: false,
+                    pinned: false,
                     error: None,
                 },
             ],
@@ -248,6 +254,7 @@ fn nested_revert_extends_hidden_and_preserves_first_saved() {
         (&a.saved, &a.restored),
         (&stored("head"), &FileState::Absent)
     );
+    assert!(a.pinned);
     assert!(rev.files.iter().any(|f| f.path == "/w/b.txt"));
 }
 
@@ -278,6 +285,7 @@ fn fork_cut_point_and_revert_event_serde() {
             },
             saved: FileState::Absent,
             observed: false,
+            pinned: true,
             error: Some("denied".into()),
         }],
     };

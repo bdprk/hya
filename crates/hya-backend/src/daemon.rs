@@ -1116,6 +1116,10 @@ pub(crate) async fn cmd_serve(
             }
         };
         let sel = cfg.settings.builtin_bundles().clone();
+        let settings = crate::app::config::user_settings::SettingsContext::capture(
+            cfg.settings.permissions_store.as_ref(),
+            &flags,
+        );
         let exclude_recovery: HashSet<SessionId> = adopted
             .as_ref()
             .map(|h| {
@@ -1154,7 +1158,8 @@ pub(crate) async fn cmd_serve(
         }
         let profile = crate::app::config::state_profile()?;
         let mut rt = engine.assemble(|st| {
-            st.with_allowed_hosts(handoff_hosts.clone())
+            st.with_user_settings(settings)
+                .with_allowed_hosts(handoff_hosts.clone())
                 .with_relay_host(rh.clone())
                 .with_instance_id(instance_id.clone())
                 .with_server_generation(server_generation)

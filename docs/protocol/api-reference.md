@@ -27,6 +27,7 @@ path segment.
 - [Pty service](#service-pty)
 - [RelayControl service](#service-relaycontrol)
 - [Session service](#service-session)
+- [Settings service](#service-settings)
 - [Turn service](#service-turn)
 - [Messages](#messages)
 - [Enums](#enums)
@@ -87,6 +88,11 @@ third-party service connectors, which are out of scope for v2.
 | `ListProviderAuth` | `GET /v2/auth` | `hya.v2.Auth.ListProviderAuth` | `ListProviderAuthRequest` | `ListProviderAuthResponse` |
 | `SetProviderAuth` | `PUT /v2/auth/{provider_id}` | `hya.v2.Auth.SetProviderAuth` | `SetProviderAuthRequest` | `SetProviderAuthResponse` |
 | `RemoveProviderAuth` | `DELETE /v2/auth/{provider_id}` | `hya.v2.Auth.RemoveProviderAuth` | `RemoveProviderAuthRequest` | `RemoveProviderAuthResponse` |
+| `ListProviderTypes` | `GET /v2/auth/provider-types` | `hya.v2.Auth.ListProviderTypes` | `ListProviderTypesRequest` | `ListProviderTypesResponse` |
+| `StartProviderLogin` | `POST /v2/auth/logins` | `hya.v2.Auth.StartProviderLogin` | `StartProviderLoginRequest` | `ProviderLogin` |
+| `GetProviderLogin` | `GET /v2/auth/logins/{login_id}` | `hya.v2.Auth.GetProviderLogin` | `GetProviderLoginRequest` | `ProviderLogin` |
+| `AnswerProviderLogin` | `POST /v2/auth/logins/{login_id}/answer` | `hya.v2.Auth.AnswerProviderLogin` | `AnswerProviderLoginRequest` | `ProviderLogin` |
+| `CancelProviderLogin` | `POST /v2/auth/logins/{login_id}/cancel` | `hya.v2.Auth.CancelProviderLogin` | `CancelProviderLoginRequest` | `ProviderLogin` |
 
 ### `Auth.ListProviderAuth`
 
@@ -104,6 +110,40 @@ models also fetches its model list.
 
 Delete the stored credentials for a provider and rebuild its route live
 (an inline config `api_key`, if any, applies again).
+
+
+### `Auth.ListProviderTypes`
+
+Kinds of provider a person can add: hya's presets, a custom endpoint
+for each registered protocol, and each sign-in flow the enabled bundles
+register. Each type carries the form a settings UI shows for it.
+
+
+### `Auth.StartProviderLogin`
+
+Start an interactive sign-in (OAuth or device code) with one of the
+flows in `ListProviderTypes`. The server runs the flow, including its
+loopback listener, and reports each step that needs the person through
+`GetProviderLogin`. On success the account is saved, a missing provider
+entry is created in `models.toml`, and the provider is rebuilt live.
+
+
+### `Auth.GetProviderLogin`
+
+A sign-in's state. With `wait_ms`, waits up to that long for a revision
+newer than `after` (long poll).
+
+
+### `Auth.AnswerProviderLogin`
+
+Answer the current step's form, such as a pasted `code#state` or
+callback URL.
+
+
+### `Auth.CancelProviderLogin`
+
+Stop a sign-in before it starts saving. Once saving begins, return the
+current state and let the sign-in finish. CANCELLED means nothing was saved.
 
 
 ## Service `BundleApi`
@@ -162,11 +202,18 @@ rebuilds that provider's route and the catalog, and emits
 | `GetProvider` | `GET /v2/providers/{provider_id}` | `hya.v2.Catalog.GetProvider` | `GetProviderRequest` | `ProviderInfo` |
 | `UpsertProvider` | `PUT /v2/providers/{provider_id}` | `hya.v2.Catalog.UpsertProvider` | `UpsertProviderRequest` | `ProviderUpdate` |
 | `RefreshProvider` | `POST /v2/providers/{provider_id}/refresh` | `hya.v2.Catalog.RefreshProvider` | `RefreshProviderRequest` | `ProviderUpdate` |
+| `RemoveProvider` | `DELETE /v2/providers/{provider_id}` | `hya.v2.Catalog.RemoveProvider` | `RemoveProviderRequest` | `RemoveProviderResponse` |
 | `RefreshBundles` | `POST /v2/bundles:refresh` | `hya.v2.Catalog.RefreshBundles` | `RefreshBundlesRequest` | `RefreshBundlesResponse` |
 | `ListBundles` | `GET /v2/bundles` | `hya.v2.Catalog.ListBundles` | `ListBundlesRequest` | `ListBundlesResponse` |
 | `InstallBundle` | `POST /v2/bundles:install` | `hya.v2.Catalog.InstallBundle` | `InstallBundleRequest` | `BundleChange` |
 | `UninstallBundle` | `POST /v2/bundles:uninstall` | `hya.v2.Catalog.UninstallBundle` | `UninstallBundleRequest` | `BundleChange` |
 | `SetBundleEnabled` | `POST /v2/bundles:set-enabled` | `hya.v2.Catalog.SetBundleEnabled` | `SetBundleEnabledRequest` | `BundleChange` |
+| `InstallRegistryBundle` | `POST /v2/bundles:install-from-registry` | `hya.v2.Catalog.InstallRegistryBundle` | `InstallRegistryBundleRequest` | `BundleChange` |
+| `UpdateBundles` | `POST /v2/bundles:update` | `hya.v2.Catalog.UpdateBundles` | `UpdateBundlesRequest` | `BundlesUpdate` |
+| `ListBundleRegistries` | `GET /v2/bundle-registries` | `hya.v2.Catalog.ListBundleRegistries` | `ListBundleRegistriesRequest` | `ListBundleRegistriesResponse` |
+| `AddBundleRegistry` | `PUT /v2/bundle-registries/{name}` | `hya.v2.Catalog.AddBundleRegistry` | `AddBundleRegistryRequest` | `BundleRegistryInfo` |
+| `RemoveBundleRegistry` | `DELETE /v2/bundle-registries/{name}` | `hya.v2.Catalog.RemoveBundleRegistry` | `RemoveBundleRegistryRequest` | `RemoveBundleRegistryResponse` |
+| `SearchRegistryBundles` | `GET /v2/registry-bundles` | `hya.v2.Catalog.SearchRegistryBundles` | `SearchRegistryBundlesRequest` | `SearchRegistryBundlesResponse` |
 | `SetProviderModel` | `PUT /v2/providers/{provider_id}/models` | `hya.v2.Catalog.SetProviderModel` | `SetProviderModelRequest` | `ProviderUpdate` |
 | `RemoveProviderModel` | `DELETE /v2/providers/{provider_id}/models` | `hya.v2.Catalog.RemoveProviderModel` | `RemoveProviderModelRequest` | `ProviderUpdate` |
 | `TestProviderModel` | `POST /v2/providers/{provider_id}/test` | `hya.v2.Catalog.TestProviderModel` | `TestProviderModelRequest` | `TestProviderModelResponse` |
@@ -211,6 +258,14 @@ Re-read the provider's config entry and key, fetch its remote model
 list into the model cache, and apply it live.
 
 
+### `Catalog.RemoveProvider`
+
+Remove a provider from `models.toml` together with its saved
+credentials and cached models (what `hya provider remove` does), and
+apply it live. An environment key alone does not restore a removed
+provider entry. Automatic discovery of local providers still applies.
+
+
 ### `Catalog.RefreshBundles`
 
 Refresh the installed-bundle catalog and the directory's Project
@@ -247,6 +302,51 @@ backend's configuration profile (`hya bundle enable|disable`), then
 refresh. Servers of other profiles keep their own setting. A disabled bundle publishes nothing:
 no agents, skills, tools, MCP servers, workflows, APIs, permission
 modes, or TUI extension.
+
+
+### `Catalog.InstallRegistryBundle`
+
+Install a bundle from a bundle registry into the user registry (what
+`hya bundle install [--registry NAME] ID[@VERSION] -y` does): resolve
+its prerequisites, download and verify the archives for this machine,
+install them as one batch, then refresh the scope. Installing a newer
+version of an installed bundle replaces it, so this also upgrades.
+
+
+### `Catalog.UpdateBundles`
+
+Install or update a batch of bundles from the registries. Resolve
+their prerequisites together, download and verify every archive,
+commit the whole batch in one transaction, then refresh the scope once.
+If any release cannot be installed, none is. Profile files are unchanged.
+
+
+### `Catalog.ListBundleRegistries`
+
+The bundle registries installs read from, in the order they are tried
+(what `hya bundle registry list` shows): hya's `official` registry
+first unless it was removed, then the added ones.
+
+
+### `Catalog.AddBundleRegistry`
+
+Add a bundle registry, or point an existing name at a new URL
+(`hya bundle registry add NAME URL`). The list is shared by every
+profile of this user.
+
+
+### `Catalog.RemoveBundleRegistry`
+
+Remove a bundle registry (`hya bundle registry remove NAME`); removing
+`official` turns hya's registry off until it is added again. Installed
+bundles stay installed.
+
+
+### `Catalog.SearchRegistryBundles`
+
+Bundles the registries offer (`hya bundle search`), read from each
+registry's index. A registry that cannot be read is reported in
+`errors`; the others are still listed.
 
 
 ### `Catalog.SetProviderModel`
@@ -891,6 +991,28 @@ draining). Fails with `session_busy` while a turn runs unless
 `force_cancel` is true.
 
 
+## Service `Settings`
+
+User configuration files: read them, and edit them key by key.
+
+| RPC | HTTP | gRPC | Request | Response |
+|---|---|---|---|---|
+| `GetSettings` | `GET /v2/settings` | `hya.v2.Settings.GetSettings` | `GetSettingsRequest` | `SettingsState` |
+| `UpdateSettings` | `PATCH /v2/settings` | `hya.v2.Settings.UpdateSettings` | `UpdateSettingsRequest` | `SettingsState` |
+
+### `Settings.GetSettings`
+
+The user's `config.toml` and `permissions.toml`, with the keys a higher
+layer (profile, environment, command line) overrides.
+
+
+### `Settings.UpdateSettings`
+
+Set or remove keys in one user file and return the new state. All edits
+apply together or not at all: an edit that leaves the file invalid
+fails the call and changes nothing.
+
+
 ## Service `Turn`
 
 Turn admission and control surface.
@@ -955,6 +1077,12 @@ One agent's saved runtime effort choice (empty when cleared).
 | `model_id` (2) | `string` |  |
 | `effort` (3) | `string` |  |
 | `updated_at` (4) | `int64` |  |
+
+### `ListModelEffortPreferencesRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
 
 ### `ListModelEffortPreferencesResponse`
 
@@ -1038,6 +1166,12 @@ Effective model state for one catalog agent.
 | `agent_id` (3) | `string` | Stable catalog agent id whose configured model is being written. |
 | `model` (4) | `optional AgentModelSelection` | New configured model; absent/null removes the agent's `model` leaf. |
 
+### `ListProviderAuthRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `ListProviderAuthResponse`
 
 
@@ -1089,6 +1223,128 @@ OAuth tokens captured from a completed provider flow.
 |---|---|---|
 | `provider` (1) | `ProviderInfo` | The provider after the live rebuild; unset when the id is not a configured provider. |
 
+### `ListProviderTypesRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
+### `ListProviderTypesResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `types` (1) | `repeated ProviderType` | Presets first, then custom protocols, then sign-in flows. |
+
+### `ProviderType`
+
+One kind of provider a person can add.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` (1) | `string` | Stable id: `preset:<id>` for a hya preset, `protocol:<kind>` for a custom endpoint, `bundle:<kind>` for a provider a bundle runs itself (a process provider, such as one that drives a local CLI), or `sign-in:<oauth_type>` for a sign-in flow. |
+| `label` (2) | `string` | Short name for a picker. |
+| `description` (3) | `string` | One line on what the type is for. |
+| `auth` (4) | `ProviderTypeAuth` | How it authenticates. |
+| `kind` (5) | `string` | Protocol `kind` the provider entry uses. |
+| `suggested_provider_id` (6) | `string` | Provider id to suggest for a new provider; the person may change it. |
+| `oauth_type` (7) | `string` | For `PROVIDER_TYPE_AUTH_SIGN_IN`: the flow's `oauth_type`. |
+| `supports_loopback` (8) | `bool` | For a sign-in flow: whether it can finish through hya's loopback listener, which needs a browser on the server's machine. |
+| `fields` (9) | `repeated FormField` | The form to show, in order. Keys a client passes on: `provider_id`, `base_url`, `api_key` and `proxy` to `UpsertProvider`, and `provider_id`, `label`, `base_url` and `proxy` to `StartProviderLogin`. |
+| `bundle_id` (10) | `string` | Bundle that registered the protocol or sign-in flow, such as `anyin233/agy`; empty for hya's built-in protocol and presets. A type appears when its bundle is enabled and leaves when it is removed. |
+| `requires_loopback` (11) | `bool` | Only offer this flow to clients with a browser on the server's machine. |
+
+### `FormField`
+
+One field of a form a server or bundle asks a client to show.
+
+| Field | Type | Description |
+|---|---|---|
+| `key` (1) | `string` | Key the value is returned under. |
+| `label` (2) | `string` | Label shown beside the field. |
+| `help` (3) | `string` | One line of help under the label. |
+| `kind` (4) | `FormFieldKind` | What the field holds. |
+| `required` (5) | `bool` | Whether a value is needed to go on. |
+| `default_value` (6) | `string` | Value to start with; empty for none. |
+| `placeholder` (7) | `string` | Hint shown while the field is empty. |
+| `choices` (8) | `repeated string` | For `FORM_FIELD_KIND_CHOICE`: the allowed values. |
+
+### `StartProviderLoginRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `provider_id` (1) | `string` | Provider id the account is saved under; created in `models.toml` when missing. |
+| `oauth_type` (2) | `string` | Sign-in flow, a `ProviderType.oauth_type`. |
+| `local` (3) | `bool` | The client runs on the server's machine, so a browser it opens can reach the server's loopback listener. When false, a flow that offers a pasted code uses it instead. A flow with requires_loopback is rejected. |
+| `label` (4) | `string` | Optional account label (`[a-z0-9][a-z0-9_-]*`, not all digits). |
+| `new_account` (5) | `bool` | Add another account instead of replacing the active one. |
+| `account` (6) | `optional uint32` | Sign in again to this existing account id. |
+| `base_url` (7) | `string` | Endpoint override for this account; empty keeps the flow's. |
+| `proxy` (8) | `optional string` | `http://` or `https://` proxy for this provider. The sign-in's own HTTP goes through it, and it is written to the provider's `models.toml` entry. Absent or empty keeps the entry's current `proxy`, if any. |
+
+### `ProviderLoginStep`
+
+One step that needs the person.
+
+| Field | Type | Description |
+|---|---|---|
+| `url` (1) | `string` | Page to open; empty when the step only asks for `fields`. |
+| `verification_code` (2) | `string` | Code to type on that page (device-code flows). |
+| `wait` (3) | `ProviderLoginWait` | How the flow waits. |
+| `message` (4) | `string` | Instructions from the flow. |
+| `open_browser` (5) | `bool` | Whether the flow expects the page opened in a browser right away. The server never opens one; the client does. |
+| `fields` (6) | `repeated FormField` | For `PROVIDER_LOGIN_WAIT_ANSWER`: the form to answer. |
+
+### `ProviderLoginResult`
+
+What a finished sign-in saved.
+
+| Field | Type | Description |
+|---|---|---|
+| `account` (1) | `uint32` | Account id under the provider. |
+| `endpoint` (2) | `string` | Endpoint the account uses. |
+| `models` (3) | `repeated string` | Models the provider listed right after sign-in; empty when the list could not be fetched yet. |
+| `provider` (4) | `ProviderInfo` | The provider after the live rebuild; unset when it could not be read. |
+
+### `ProviderLogin`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `login_id` (1) | `string` | Id for the other login calls. |
+| `provider_id` (2) | `string` | Provider the account is saved under. |
+| `oauth_type` (3) | `string` | Flow in use. |
+| `state` (4) | `ProviderLoginState` | Where the sign-in is. |
+| `step` (5) | `ProviderLoginStep` | Set while `state` is `PROVIDER_LOGIN_STATE_WAITING`. |
+| `error` (6) | `string` | Set when `state` is `PROVIDER_LOGIN_STATE_FAILED`. |
+| `result` (7) | `ProviderLoginResult` | Set when `state` is `PROVIDER_LOGIN_STATE_SUCCEEDED`. |
+| `revision` (8) | `uint64` | Grows with every change; pass it to `GetProviderLogin.after`. |
+
+### `GetProviderLoginRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `login_id` (1) | `string` | Sign-in id. |
+| `after` (2) | `uint64` | Wait for a revision newer than this one. |
+| `wait_ms` (3) | `uint64` | Longest wait in milliseconds; 0 answers at once. Capped at 30000. |
+
+### `AnswerProviderLoginRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `login_id` (1) | `string` | Sign-in id. |
+| `values` (2) | `map<string, string>` | Values of the current step's fields, by key. |
+
+### `CancelProviderLoginRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `login_id` (1) | `string` | Sign-in id. |
+
 ### `ListBundleApisRequest`
 
 
@@ -1128,7 +1384,7 @@ One endpoint a published bundle registers.
 | `bundle` (2) | `string` | Bundle identity id; contains `/`, so HTTP carries it percent-encoded as one path segment. |
 | `method` (3) | `string` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, or `DELETE` (HTTP: the request method). |
 | `path` (4) | `string` | Request path below the bundle mount with a leading `/` (for example `/items/42`); segments may be percent-encoded. |
-| `string> query` (5) | `map<string,` | Query parameters passed to the process verbatim (HTTP: the query string). |
+| `query` (5) | `map<string, string>` | Query parameters passed to the process verbatim (HTTP: the query string). |
 | `body` (6) | `google.protobuf.Value` | JSON request body; absent for none (HTTP: the request body, at most 512 KiB). |
 | `body_json` (7) | `optional bytes` | Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field. |
 
@@ -1140,7 +1396,7 @@ One endpoint a published bundle registers.
 | `bundle` (1) | `string` | Bundle identity id (HTTP: one percent-encoded path segment). |
 | `method` (2) | `string` | HTTP method: `GET`, `POST`, `PUT`, `PATCH`, or `DELETE`. |
 | `path` (3) | `string` | Request path below the bundle mount with a leading `/`. |
-| `string> query` (4) | `map<string,` | Query parameters passed to the process verbatim. |
+| `query` (4) | `map<string, string>` | Query parameters passed to the process verbatim. |
 | `body` (5) | `google.protobuf.Value` | JSON request body; absent for none (at most 512 KiB). |
 | `body_json` (6) | `optional bytes` | Alternative gRPC input containing UTF-8 JSON bytes. Set only one body field. |
 
@@ -1255,6 +1511,7 @@ One provider route with aggregate auth state.
 | `base_url` (7) | `string` | Config `base_url`; empty for the offline provider. |
 | `key_source` (8) | `string` | Where the provider's credential comes from: `saved` (an API key in `auth/<id>.yaml`), `oauth` (a saved OAuth bundle), `config` (an inline `api_key` in `config.yaml`), or `none`. Never the secret itself. |
 | `model_count` (9) | `uint32` | Number of model rows the provider currently serves. |
+| `proxy` (10) | `string` | Config `proxy`: the `http://` or `https://` proxy this provider's requests go through; empty when unset (the `HTTPS_PROXY` environment applies). Credentials in the URL are replaced by `***`. |
 
 ### `ListProvidersResponse`
 
@@ -1301,9 +1558,10 @@ Provider detail with its model rows.
 |---|---|---|
 | `directory` (1) | `string` | Directory context (unused; providers are process-wide). |
 | `provider_id` (2) | `string` | Provider id: 1-64 ASCII letters, digits, `-`, or `_` (`hya` is reserved for the offline provider). |
-| `kind` (3) | `string` | Protocol kind: one of `ListProvidersResponse.protocols` or one of its aliases (`openai-compatible` and `openai-completion` for `openai`); another value is rejected with `PROVIDER_INVALID_REQUEST`. |
+| `kind` (3) | `string` | Protocol kind: one of `ListProvidersResponse.protocols` or one of its aliases (`openai-compatible` and `openai-completion` for `openai`); another value is rejected with `invalid_argument`. |
 | `base_url` (4) | `string` | API root, `http://` or `https://` (for example `https://api.openai.com/v1`). |
 | `api_key` (5) | `optional string` | API key to save in `auth/<id>.yaml`; absent or empty keeps the current credential. |
+| `proxy` (6) | `optional string` | `http://` or `https://` proxy to send this provider's requests through (for example `http://127.0.0.1:7890`), overriding `HTTPS_PROXY`. Absent keeps the current setting; empty removes it; a value is written to the provider's `models.toml` entry. Another scheme is rejected with `invalid_argument`. |
 
 ### `RefreshProviderRequest`
 
@@ -1436,6 +1694,120 @@ The bundle a management call changed and the refresh that followed.
 |---|---|---|
 | `bundle_id` (1) | `string` |  |
 | `refresh` (2) | `RefreshBundlesResponse` |  |
+
+### `InstallRegistryBundleRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `directory` (1) | `string` | Directory scope of the refresh that follows. |
+| `bundle` (2) | `string` | Bundle id (`publisher/name`), optionally pinned as `publisher/name@1.2.3`. |
+| `registry` (3) | `string` | When omitted, use the first registry offering each requested id and version. |
+| `overwrite` (4) | `bool` | Replace installed bundles that claim the same namespace. |
+
+### `UpdateBundlesRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `directory` (1) | `string` | Directory scope of the refresh that follows. |
+| `bundles` (2) | `repeated string` | Releases to install, each `publisher/name@1.2.3` (or `publisher/name` for the newest), one per bundle; a client sends the releases it showed. |
+| `registry` (3) | `string` | When omitted, use the first registry offering each requested id and version. |
+
+### `BundlesUpdate`
+
+The bundles an update installed and the one refresh that followed.
+
+| Field | Type | Description |
+|---|---|---|
+| `bundle_ids` (1) | `repeated string` | Ids of the requested bundles, in request order. |
+| `refresh` (2) | `RefreshBundlesResponse` |  |
+
+### `ListBundleRegistriesRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
+### `ListBundleRegistriesResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `registries` (1) | `repeated BundleRegistryInfo` | In the order installs try them. |
+
+### `BundleRegistryInfo`
+
+One bundle registry.
+
+| Field | Type | Description |
+|---|---|---|
+| `name` (1) | `string` | Name `--registry` and `registry` fields take; `official` is hya's own. |
+| `url` (2) | `string` | Root URL of the registry (it serves `v2/index.json`). |
+| `official` (3) | `bool` | hya's official registry, whose artifacts must carry Sigstore proofs. |
+
+### `AddBundleRegistryRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `name` (1) | `string` | ASCII letters, digits, `-`, `_` and `.`. |
+| `url` (2) | `string` | Root URL: `https://`, `http://` on a loopback host, or `file://`. |
+
+### `RemoveBundleRegistryRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `name` (1) | `string` |  |
+
+### `RemoveBundleRegistryResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `registries` (1) | `repeated BundleRegistryInfo` | The registries left, in order. |
+
+### `SearchRegistryBundlesRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `query` (1) | `string` | Matched case-insensitively against id, summary, tags and capabilities; empty lists every bundle. |
+| `registry` (2) | `string` | Only this registry; empty searches all of them. |
+
+### `SearchRegistryBundlesResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `bundles` (1) | `repeated RegistryBundle` | Sorted by registry order, then id. |
+| `errors` (2) | `repeated BundleRegistryError` | Registries that could not be read. |
+
+### `RegistryBundle`
+
+One bundle a registry offers, from its index.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` (1) | `string` | `publisher/name`. |
+| `summary` (2) | `string` |  |
+| `latest_version` (3) | `string` |  |
+| `runtime_kind` (4) | `string` | `js`, `python`, `native`, ... |
+| `trust_tier` (5) | `string` | `official`, `verified`, `community` or `local`. |
+| `capabilities` (6) | `repeated string` | What it contributes, such as `providers` or `agents`. |
+| `tags` (7) | `repeated string` |  |
+| `supported_targets` (8) | `repeated string` | Platforms with a prebuilt archive; `any` for every platform. |
+| `registry` (9) | `string` | Registry that lists it. |
+| `installed_version` (10) | `string` | Version in the user registry; empty when not installed there. |
+
+### `BundleRegistryError`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `registry` (1) | `string` |  |
+| `message` (2) | `string` |  |
 
 ### `SetProviderModelRequest`
 
@@ -1673,6 +2045,21 @@ List verified, prepared frontend extension descriptors visible in a directory.
 | `extensions` (1) | `repeated TuiExtensionDescriptor` |  |
 | `generation` (2) | `uint64` | Runtime generation of the returned TUI extension descriptors. |
 
+### `RemoveProviderRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `provider_id` (1) | `string` | Provider to remove. |
+
+### `RemoveProviderResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `removed` (1) | `bool` | Whether `models.toml` had an entry for the provider. |
+| `references` (2) | `repeated string` | `config.toml` keys that still name a model of the provider (such as `default_model`); they fail until changed. |
+
 ### `Error`
 
 Stable, machine-readable HTTP error payload.
@@ -1800,6 +2187,12 @@ One curated projected event or live-only notification.
 | `session_generation_changed` (33) | `oneof `payload`: SessionGenerationChanged` | A session's runtime generation or pending-reload state changed. Live-only (`seq` 0, `session` names the root session). |
 | `update_progress` (34) | `oneof `payload`: UpdateProgress` | Live progress update emitted while an in-app `ApplyUpdate` or `RollbackUpdate` runs. Live-only and process-wide (`seq` 0, empty `session`). |
 
+### `SessionCostChanged`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `JobUpdated`
 
 A background job changed. A start carries every field of the job; an end
@@ -1868,9 +2261,15 @@ A session's pinned generation or reload-pending state changed.
 | `latest_generation` (2) | `uint64` | Latest runtime generation available for the session's scope. |
 | `reload_pending` (3) | `bool` | True when a newer generation is waiting for `/reload` or interrupt+restart. |
 
-### `ServerStopping`
+### `ProjectsUpdated`
 
 The Project list changed; carries no fields.
+
+| Field | Type | Description |
+|---|---|---|
+
+### `ServerStopping`
+
 Why the server is going away.
 
 | Field | Type | Description |
@@ -1930,10 +2329,16 @@ Session metadata changed.
 | `archived` (6) | `optional bool` | New archived flag of a root session when changed: `true` when it was archived, `false` when it was unarchived (explicitly or by a new turn). |
 | `busy` (7) | `optional bool` | New busy state of a root session (`SessionInfo.busy`). It is `true` while a server run, engine turn, or native service holds the session busy, and `false` when all such work has finished. Live-only (`seq` 0), set alone, and only on the global stream (also with `interactions_only`); never on session streams and never replayed. |
 
-### `MessageStarted`
+### `SessionDeleted`
 
 A session was deleted: its log is gone. Live-only (`seq` 0), for root
 sessions only, on the global stream (also with `interactions_only`).
+
+| Field | Type | Description |
+|---|---|---|
+
+### `MessageStarted`
+
 A message started.
 
 | Field | Type | Description |
@@ -2233,6 +2638,12 @@ A persisted permission rule. Deleting it revokes it live.
 | `directory` (1) | `string` | Accepted for symmetry and ignored: a rule id is unique across every Project and the global scope. |
 | `rule` (2) | `string` | Rule identifier to delete. |
 
+### `DeleteSavedRuleResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `PermissionGroupMember`
 
 A single permission check awaiting approval.
@@ -2339,6 +2750,12 @@ session grants can be restored from the event log with their last durable budget
 | `message` (3) | `string` | Entry message text. |
 | `extra` (4) | `google.protobuf.Struct` | Structured extras as a JSON object. |
 
+### `IngestLogResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `McpServerStatus`
 
 Status of one MCP server.
@@ -2373,7 +2790,7 @@ stdio transport: launch a local command.
 |---|---|---|
 | `command` (1) | `string` | Executable to launch. |
 | `args` (2) | `repeated string` | Arguments passed to the executable. |
-| `string> env` (3) | `map<string,` | Extra environment variables for the child process. |
+| `env` (3) | `map<string, string>` | Extra environment variables for the child process. |
 
 ### `UrlTransport`
 
@@ -2441,6 +2858,12 @@ HTTP/SSE transport: connect to a URL.
 |---|---|---|
 | `directory` (1) | `string` | Ignored: this rpc does not depend on a directory. |
 | `name` (2) | `string` | Server name whose credentials should be removed. |
+
+### `RemoveMcpAuthResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
 
 ### `SessionMcpPeer`
 
@@ -2630,6 +3053,12 @@ Recorded failure of the turn behind an assistant message.
 | `message` (2) | `string` | Message identifier. |
 | `part` (3) | `string` | Part identifier within the message. |
 
+### `DeleteMessagePartResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `TodoItem`
 
 One todo item of a session's plan.
@@ -2686,6 +3115,12 @@ headless execution.
 | `tty` (11) | `bool` | The job runs in a pseudo-terminal and accepts `job` op `input`. |
 | `notify` (12) | `optional string` | Regex whose matching output lines reach the model as notices; unset when the job has none. |
 | `service` (13) | `bool` | Whether the job was started with `service: true`. |
+
+### `GetHealthRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
 
 ### `GetHealthResponse`
 
@@ -3006,6 +3441,12 @@ One Project.
 |---|---|---|
 | `project` (1) | `string` | Project identifier. |
 
+### `DeleteProjectResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `ListProjectDirectoriesRequest`
 
 
@@ -3139,6 +3580,12 @@ State snapshot of one PTY session.
 | `rows` (4) | `uint32` | Current terminal height in rows. |
 | `cwd` (5) | `string` | Working directory the session started in. |
 
+### `ListShellsRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `ListShellsResponse`
 
 
@@ -3156,7 +3603,7 @@ State snapshot of one PTY session.
 | `cols` (3) | `uint32` | Initial terminal width in columns. |
 | `rows` (4) | `uint32` | Initial terminal height in rows. |
 | `cwd` (5) | `string` | Absolute working directory for the shell; defaults to the scope directory. |
-| `string> env` (6) | `map<string,` | Extra environment variables for the shell process. |
+| `env` (6) | `map<string, string>` | Extra environment variables for the shell process. |
 
 ### `GetPtyRequest`
 
@@ -3180,6 +3627,12 @@ State snapshot of one PTY session.
 | Field | Type | Description |
 |---|---|---|
 | `id` (1) | `string` | PTY session identifier. |
+
+### `DeletePtyResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
 
 ### `CreateConnectTokenRequest`
 
@@ -3284,6 +3737,30 @@ Server-to-client terminal frame.
 |---|---|---|
 | `status` (1) | `RelayStatus` | The connector's state right after starting. |
 | `link` (2) | `string` | The full relay link (secret). |
+
+### `DisconnectRelayRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
+### `GetRelayStatusRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
+### `GetRelayLinkRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
+### `RotateRelayKeyRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
 
 ### `RelayStatus`
 
@@ -3498,6 +3975,12 @@ clears the existing roots. The same validation as for creation applies.
 |---|---|---|
 | `session` (1) | `string` | Session identifier. |
 
+### `DeleteSessionResponse`
+
+
+| Field | Type | Description |
+|---|---|---|
+
 ### `ForkSessionRequest`
 
 
@@ -3582,6 +4065,64 @@ clears the existing roots. The same validation as for creation applies.
 | `new_generation` (3) | `uint64` | Runtime generation the session is now bound to. |
 | `handoff_required` (4) | `bool` | True when the session was unpinned from a draining server process and the client must reconnect to `target_url` for the new server generation. |
 | `target_url` (5) | `string` | Replacement server URL to reconnect to when `handoff_required` is true. |
+
+### `GetSettingsRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+
+### `SettingsFileState`
+
+One user configuration file as stored.
+
+| Field | Type | Description |
+|---|---|---|
+| `file` (1) | `SettingsFile` | Which file this is. |
+| `path` (2) | `string` | Absolute path of the file on the backend machine. |
+| `exists` (3) | `bool` | Whether the file exists. A missing file reads as its defaults. |
+| `values` (4) | `google.protobuf.Struct` | The file's own keys as a JSON object (no defaults, no other layers). Secret values (API keys, tokens, passwords, environment and header values) read as `"<redacted>"`; `{env:VAR}` references are shown. |
+| `error` (5) | `string` | Why the file cannot be read or is invalid; `values` is then empty. |
+
+### `SettingsOverride`
+
+A `config.toml` key whose effective value comes from a layer above the
+user's base file, so editing the base file does not change it.
+
+| Field | Type | Description |
+|---|---|---|
+| `path` (1) | `repeated string` | Key path, e.g. `["context", "compact_max_context"]`. |
+| `source` (2) | `string` | The layer that sets it: `profile:<name>`, `env:<VAR>` or `cli:<flag>`. |
+| `value` (3) | `google.protobuf.Value` | The effective value from that layer (secrets redacted as in `values`). |
+
+### `SettingsState`
+
+The user configuration files and how they apply to this process.
+
+| Field | Type | Description |
+|---|---|---|
+| `config` (1) | `SettingsFileState` | `config.toml`. |
+| `permissions` (2) | `SettingsFileState` | `permissions.toml`. |
+| `overrides` (3) | `repeated SettingsOverride` | `config.toml` keys a profile, environment variable or command-line flag overrides for this process. |
+| `profile` (4) | `string` | The active configuration profile. |
+| `restart_required` (5) | `bool` | A config edit since startup may require a restart for full effect. The daemon can reload default_agent, reasoning, context.compact_max_context and bundles.session_idle_secs directly. Permissions edits apply live. |
+
+### `SettingsEdit`
+
+One key to set or remove.
+
+| Field | Type | Description |
+|---|---|---|
+| `path` (1) | `repeated string` | Key path from the file's root, e.g. `["context", "token_accounting"]` or `["mcp", "docs"]`. Must not be empty or name `schema_version`. |
+| `value` (2) | `google.protobuf.Value` | New value. A JSON object becomes a TOML table; numbers without a fraction become integers. Absent or `null` removes the key. A value must not contain `"<redacted>"`. |
+
+### `UpdateSettingsRequest`
+
+
+| Field | Type | Description |
+|---|---|---|
+| `file` (1) | `SettingsFile` | The file to edit. |
+| `edits` (2) | `repeated SettingsEdit` | Edits, applied in order. |
 
 ### `PromptTurn`
 
@@ -3716,6 +4257,53 @@ Which tier resolved an agent's effective base model.
 | `AGENT_MODEL_SOURCE_CONFIGURED` | 2 | The agent has an explicit direct model or category policy. |
 | `AGENT_MODEL_SOURCE_REMEMBERED` | 3 | A durable preference retained and matching the current catalog. |
 | `AGENT_MODEL_SOURCE_DEFAULT` | 4 | No configured or retained model; the process base is used. |
+
+### `ProviderTypeAuth`
+
+How a provider of a type proves who is calling.
+
+| Value | Number | Description |
+|---|---|---|
+| `PROVIDER_TYPE_AUTH_UNSPECIFIED` | 0 | Unset sentinel; never emitted by the server. |
+| `PROVIDER_TYPE_AUTH_API_KEY` | 1 | An API key, saved with `SetProviderAuth` or `UpsertProvider`. |
+| `PROVIDER_TYPE_AUTH_NONE` | 2 | No credential (a local server such as Ollama). |
+| `PROVIDER_TYPE_AUTH_SIGN_IN` | 3 | An interactive sign-in started with `StartProviderLogin`. |
+
+### `FormFieldKind`
+
+What a form field holds.
+
+| Value | Number | Description |
+|---|---|---|
+| `FORM_FIELD_KIND_UNSPECIFIED` | 0 | Unset sentinel; never emitted by the server. |
+| `FORM_FIELD_KIND_TEXT` | 1 | One line of text. |
+| `FORM_FIELD_KIND_SECRET` | 2 | A secret: shown masked and never echoed back by the server. |
+| `FORM_FIELD_KIND_URL` | 3 | An `http://` or `https://` URL. |
+| `FORM_FIELD_KIND_CHOICE` | 4 | One of `choices`. |
+
+### `ProviderLoginState`
+
+Where a sign-in is.
+
+| Value | Number | Description |
+|---|---|---|
+| `PROVIDER_LOGIN_STATE_UNSPECIFIED` | 0 | Unset sentinel; never emitted by the server. |
+| `PROVIDER_LOGIN_STATE_WORKING` | 1 | The flow is working; nothing is asked of the person. |
+| `PROVIDER_LOGIN_STATE_WAITING` | 2 | `step` says what the person must do. |
+| `PROVIDER_LOGIN_STATE_SUCCEEDED` | 3 | Signed in; `result` is set. |
+| `PROVIDER_LOGIN_STATE_FAILED` | 4 | Stopped with `error`; nothing was saved. |
+| `PROVIDER_LOGIN_STATE_CANCELLED` | 5 | Cancelled; nothing was saved. |
+
+### `ProviderLoginWait`
+
+How the flow waits once the person has the page.
+
+| Value | Number | Description |
+|---|---|---|
+| `PROVIDER_LOGIN_WAIT_UNSPECIFIED` | 0 | Unset sentinel; never emitted by the server. |
+| `PROVIDER_LOGIN_WAIT_CALLBACK` | 1 | The browser returns to hya's loopback listener by itself. |
+| `PROVIDER_LOGIN_WAIT_POLL` | 2 | hya polls the provider until the person approves (device code). |
+| `PROVIDER_LOGIN_WAIT_ANSWER` | 3 | The person answers `fields` with `AnswerProviderLogin`. |
 
 ### `AuthStatus`
 
@@ -3925,6 +4513,16 @@ Kind of a session (ADR-0024).
 | `SESSION_KIND_UNSPECIFIED` | 0 | Unset. On `CreateSessionRequest` it means `SESSION_KIND_PROJECT`; the server never reports it. |
 | `SESSION_KIND_PROJECT` | 1 | A session of a Project: its workdir lies inside the Project's roots (sessions created before Projects existed have no Project). |
 | `SESSION_KIND_TEMPORARY` | 2 | A session of no Project, working in its own fresh scratch directory `$XDG_CACHE_HOME/hya/scratch/<session id>` (fallback `$HOME/.cache/hya/scratch/<session id>`), which hya never deletes. |
+
+### `SettingsFile`
+
+One of the user configuration files.
+
+| Value | Number | Description |
+|---|---|---|
+| `SETTINGS_FILE_UNSPECIFIED` | 0 | Unset sentinel; rejected by `UpdateSettings`. |
+| `SETTINGS_FILE_CONFIG` | 1 | `config.toml`: core backend configuration. |
+| `SETTINGS_FILE_PERMISSIONS` | 2 | `permissions.toml`: permission rules, presets and Project trust. |
 
 ### `TurnState`
 

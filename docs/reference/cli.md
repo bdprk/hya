@@ -288,7 +288,7 @@ Logout with `claude-plan` clears local credentials only. Hya warns if it cannot 
 
 | Command | Description |
 | --- | --- |
-| `hya provider add [--name <ID>] [--base-url <URL>] [--protocol <KIND>] [--api-key <KEY> \| --api-key-stdin] [-y]` | Interactive or scripted wizard to add a provider to `models.toml`, test `/models`, and sync a running daemon. |
+| `hya provider add [--name <ID>] [--base-url <URL>] [--protocol <KIND>] [--api-key <KEY> \| --api-key-stdin] [--proxy <URL>] [-y]` | Interactive or scripted wizard to add a provider to `models.toml`, discover models, and sync a running daemon. With `--protocol <KIND>` for a process provider declaring `endpoint: "none"`, omit `--base-url`. If it supports subscription sign-in, a key is optional. `--proxy` (`http://` or `https://`) sends the provider's requests through that proxy and saves it as `proxy`. |
 | `hya provider list [--refresh] [--json]` | List configured providers with protocol, base URL, auth status, and model count. |
 | `hya provider remove <ID> [-y]` | Remove a provider from `models.toml`, delete its saved credentials, and clear its model cache. |
 

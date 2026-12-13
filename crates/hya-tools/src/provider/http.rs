@@ -225,6 +225,7 @@ pub struct HttpProvider {
     account_lister: Option<AccountLister>,
     response_header_timeout: Duration,
     retry: RetryConfig,
+    proxy: Option<String>,
     clients: [ClientShard; CLIENT_SHARDS],
     route_slots: Arc<Semaphore>,
     assign_shard: Mutex<()>,
@@ -277,6 +278,7 @@ impl HttpProvider {
             account_lister: None,
             response_header_timeout: Duration::from_secs(60),
             retry: RetryConfig::default(),
+            proxy: None,
             clients: std::array::from_fn(|_| ClientShard::default()),
             route_slots: Arc::new(Semaphore::new(ROUTE_REQUESTS)),
             assign_shard: Mutex::new(()),
@@ -336,6 +338,15 @@ impl HttpProvider {
     #[must_use]
     pub fn with_retry(mut self, v: RetryConfig) -> Self {
         self.retry = v.normalized();
+        self
+    }
+
+    /// Sends every request of this route through an `http(s)://` proxy,
+    /// ahead of `HTTPS_PROXY` / `HTTP_PROXY`. Takes effect when the route's
+    /// clients are first built, so set it before the first request.
+    #[must_use]
+    pub fn with_proxy(mut self, proxy: Option<String>) -> Self {
+        self.proxy = proxy;
         self
     }
 
@@ -903,10 +914,13 @@ impl HttpProvider {
         let client = shard
             .client
             .get_or_init(|| {
-                ClientShard::builder_for_url(url)
-                    .use_preconfigured_tls(shared_tls()?.clone())
-                    .build()
-                    .map_err(|e| e.to_string())
+                crate::provider::apply_proxy(
+                    ClientShard::builder_for_url(url),
+                    self.proxy.as_deref(),
+                )?
+                .use_preconfigured_tls(shared_tls()?.clone())
+                .build()
+                .map_err(|e| e.to_string())
             })
             .as_ref()
             .map_err(|e| ProviderError::Http(e.clone()))?;
@@ -1595,6 +1609,7 @@ pub mod host_codec {
         base: &str,
         cred: Option<RouteCredential>,
         extra: &BTreeMap<String, String>,
+        proxy: Option<&str>,
     ) -> ProviderDiscoveryOutcome {
         let auth = if cred.is_some() {
             AuthPresence::Credentialed
@@ -1602,10 +1617,11 @@ pub mod host_codec {
             AuthPresence::Unauthenticated
         };
         let authority = Authority::new(Purpose::Catalog, cred.as_ref(), true);
-        let client = match discovery_client(base) {
+        let client = match discovery_client(base, proxy) {
             Ok(c) => c,
             Err(error) => return ProviderDiscoveryOutcome::Failed { error },
         };
+        let client = &client;
         run_paginated(auth, None::<String>, |mut ep, cursor| {
             let cred = cred.as_ref();
             async move {

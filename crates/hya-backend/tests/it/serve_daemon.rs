@@ -479,6 +479,14 @@ async fn api_bundle_change_refreshes_other_profile_even_when_local_refresh_fails
     let scratch = Scratch::new("hya-api-bundle-refresh-other")?;
     std::fs::create_dir_all(scratch.0.join("config/hya/profiles"))?;
     std::fs::write(scratch.0.join("config/hya/profiles/auto.toml"), "")?;
+    // Creating the registry itself publishes an empty generation. Do it before
+    // either watcher starts so the first notification really is the install.
+    let bundles = scratch.0.join("data/hya/bundles");
+    std::fs::create_dir_all(&bundles)?;
+    hya_backend::app::bundle_registry::BundleRegistry::connect(
+        &bundles.join("registry.sqlite3").to_string_lossy(),
+    )
+    .await?;
     let blocked = scratch.0.join("blocked-project");
     std::fs::create_dir_all(&blocked)?;
     let blocked_s = blocked.to_string_lossy().into_owned();
@@ -518,43 +526,36 @@ async fn api_bundle_change_refreshes_other_profile_even_when_local_refresh_fails
     )?;
 
     let client = reqwest::Client::builder().no_proxy().build()?;
-    let wait_sse_catalog_updated = |mut stream: TcpStream| {
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(10)))
-                .map_err(|e| e.to_string())?;
-            let mut buf = String::new();
-            let mut chunk = [0u8; 1024];
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < deadline {
-                match stream.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                        if buf.contains("catalogUpdated") {
-                            return Ok(());
-                        }
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) =>
-                    {
-                        break;
-                    }
-                    Err(e) => return Err(e.to_string()),
+    let subscribe = || client.get(format!("{auto_url}/v2/events/stream")).send();
+    async fn wait_bundle_update(mut stream: reqwest::Response) -> TestResult {
+        // A settings reload can also publish catalogUpdated. Wait for the
+        // registry change before starting the opposite operation.
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(chunk) = stream.chunk().await? {
+                buf.extend_from_slice(&chunk);
+                if buf.split(|&b| b == b'\n').any(|line| {
+                    line.strip_prefix(b"data: ")
+                        .and_then(|json| serde_json::from_slice::<Value>(json).ok())
+                        .is_some_and(|v| v["event"]["catalogUpdated"]["bundlesChanged"] == true)
+                }) {
+                    return Ok(());
                 }
             }
-            Err(format!(
-                "other daemon never emitted catalogUpdated; got: {buf}"
-            ))
+            Err("other daemon closed the event stream".into())
         })
-    };
+        .await
+        .map_err(|_| {
+            format!(
+                "missing bundle update, got: {}",
+                String::from_utf8_lossy(&buf)
+            )
+        })?
+    }
 
     // 1. User-scope install on `default` daemon with a blocked `directory` causes local
     // refresh_scope to fail after committing to the shared registry, yet `auto` still refreshes.
-    let sse_install = wait_sse_catalog_updated(open_events(&auto_url)?);
+    let sse_install = subscribe().await?.error_for_status()?;
     let resp = client
         .post(format!("{base_url}/v2/bundles:install"))
         .json(&hya_api::v2::InstallBundleRequest {
@@ -565,18 +566,15 @@ async fn api_bundle_change_refreshes_other_profile_even_when_local_refresh_fails
         })
         .send()
         .await?;
-    assert!(
-        !resp.status().is_success(),
-        "expected local refresh failure for blocked directory, got {}",
-        resp.status()
-    );
-    sse_install
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let error = resp.text().await?;
+    assert!(error.contains("project trust is set to none"), "{error}");
+    wait_bundle_update(sse_install)
         .await
-        .map_err(|e| format!("join sse_install: {e}"))?
         .map_err(|e| format!("install refresh check: {e}"))?;
 
     // 2. Same for user-scope uninstall when local refresh fails.
-    let sse_uninstall = wait_sse_catalog_updated(open_events(&auto_url)?);
+    let sse_uninstall = subscribe().await?.error_for_status()?;
     let resp = client
         .post(format!("{base_url}/v2/bundles:uninstall"))
         .json(&hya_api::v2::UninstallBundleRequest {
@@ -586,14 +584,11 @@ async fn api_bundle_change_refreshes_other_profile_even_when_local_refresh_fails
         })
         .send()
         .await?;
-    assert!(
-        !resp.status().is_success(),
-        "expected local refresh failure for blocked directory on uninstall, got {}",
-        resp.status()
-    );
-    sse_uninstall
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let error = resp.text().await?;
+    assert!(error.contains("project trust is set to none"), "{error}");
+    wait_bundle_update(sse_uninstall)
         .await
-        .map_err(|e| format!("join sse_uninstall: {e}"))?
         .map_err(|e| format!("uninstall refresh check: {e}"))?;
 
     for profile in [None, Some("auto")] {

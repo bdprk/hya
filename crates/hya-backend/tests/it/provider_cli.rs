@@ -102,6 +102,38 @@ fn config(root: &Path) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_replacement_probes_through_the_saved_proxy() -> TestResult {
+    let scratch = Scratch::new("hya-interactive-proxy")?;
+    let proxy = FakeModels::start("sk-test").await?;
+    let direct = FakeModels::start("sk-test").await?;
+    let mut args = vec![
+        "add",
+        "--base-url",
+        &direct.base,
+        "--protocol",
+        "openai",
+        "--api-key",
+        "sk-test",
+        "--yes",
+    ];
+    let interactive = args.len();
+    args.extend([
+        "--name",
+        "gw",
+        "--proxy",
+        proxy.base.trim_end_matches("/v1"),
+    ]);
+    assert_success("add with proxy", &provider(&scratch, &args, "")?);
+    assert_success(
+        "interactive replacement",
+        &provider(&scratch, &args[..interactive], "gw\n")?,
+    );
+    assert_eq!(proxy.fetches.load(Ordering::SeqCst), 2);
+    assert_eq!(direct.fetches.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_add_reject_list_logout_and_remove_end_to_end() -> TestResult {
     let s = Scratch::new("hya-provider-e2e")?;
     let root = &s.0;

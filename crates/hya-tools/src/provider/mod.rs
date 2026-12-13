@@ -1,5 +1,7 @@
 pub mod http;
+pub mod login;
 pub mod process;
+pub mod proxy;
 
 use std::{collections::BTreeMap, time::Duration};
 
@@ -36,6 +38,7 @@ pub use {
     },
     openai::{OpenAiChatDecoder, OpenAiChatProtocol},
     process::{ProcessProvider, ProcessProviderKind},
+    proxy::{apply_proxy, redact_proxy_url, validate_proxy_url},
     router::ProviderRouter,
     secrecy::{ExposeSecret, SecretString},
     wire::invalid_tool_arguments,
@@ -907,6 +910,17 @@ pub mod kinds {
         pub fn labels(&self) -> impl Iterator<Item = &str> {
             self.kinds.keys().map(String::as_str)
         }
+        /// Returns who registered a kind: a bundle id, or `core` for hya's
+        /// built-in OpenAI-compatible protocol.
+        #[must_use]
+        pub fn source(&self, l: &str) -> Option<&str> {
+            self.kinds.get(l).map(|(src, _)| src.as_str())
+        }
+        /// Returns who registered a sign-in flow: a bundle id.
+        #[must_use]
+        pub fn flow_source(&self, t: &str) -> Option<&str> {
+            self.flows.get(t).map(|(src, _)| src.as_str())
+        }
         pub fn oauth_types(&self) -> impl Iterator<Item = &str> {
             self.flows.keys().map(String::as_str)
         }
@@ -1209,6 +1223,7 @@ pub mod catalog_discovery {
         pub base_url: String,
         pub credential: Option<RouteCredential>,
         headers: BTreeMap<String, String>,
+        proxy: Option<String>,
     }
     #[derive(Clone, Debug, Default, PartialEq)]
     pub struct DiscoveredModel {
@@ -1244,11 +1259,19 @@ pub mod catalog_discovery {
                 base_url: base_url.into(),
                 credential: credential.filter(|c| !c.token().is_empty()),
                 headers: BTreeMap::new(),
+                proxy: None,
             }
         }
         #[must_use]
         pub fn with_headers(mut self, headers: BTreeMap<String, String>) -> Self {
             self.headers = headers;
+            self
+        }
+        /// Sends the catalog request through this `http(s)://` proxy instead
+        /// of the environment's.
+        #[must_use]
+        pub fn with_proxy(mut self, proxy: Option<String>) -> Self {
+            self.proxy = proxy;
             self
         }
     }
@@ -1454,36 +1477,54 @@ pub mod catalog_discovery {
             .collect()
     }
 
-    pub(crate) fn discovery_client(url: &str) -> Result<&'static reqwest::Client, CatalogFailure> {
+    /// The client for catalog requests to `url`: a shared one, or a fresh one
+    /// when `proxy` routes the request through a provider's own proxy.
+    ///
+    /// * `url` - the endpoint, which picks the TLS roots.
+    /// * `proxy` - the provider's `proxy` URL.
+    pub(crate) fn discovery_client(
+        url: &str,
+        proxy: Option<&str>,
+    ) -> Result<reqwest::Client, CatalogFailure> {
         static HTTP: OnceLock<Result<reqwest::Client, ()>> = OnceLock::new();
         static HTTPS: OnceLock<Result<reqwest::Client, ()>> = OnceLock::new();
-        let build = |tls: rustls::ClientConfig| {
-            reqwest::Client::builder()
+        let build = |tls: rustls::ClientConfig, proxy: Option<&str>| {
+            let b = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(3))
                 .timeout(Duration::from_secs(8))
-                .use_preconfigured_tls(tls)
+                .use_preconfigured_tls(tls);
+            crate::provider::apply_proxy(b, proxy)
+                .map_err(|_| ())?
                 .build()
                 .map_err(|_| ())
         };
-        let slot = if url.starts_with("http://") {
-            HTTP.get_or_init(|| {
-                let p = rustls::crypto::CryptoProvider::get_default()
-                    .cloned()
-                    .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
-                build(
-                    rustls::ClientConfig::builder_with_provider(p)
-                        .with_protocol_versions(rustls::ALL_VERSIONS)
-                        .map_err(|_| ())?
-                        .with_root_certificates(rustls::RootCertStore::empty())
-                        .with_no_client_auth(),
-                )
-            })
-        } else {
-            HTTPS
-                .get_or_init(|| build(crate::provider::http::shared_tls().map_err(|_| ())?.clone()))
+        let plain_tls = || {
+            let p = rustls::crypto::CryptoProvider::get_default()
+                .cloned()
+                .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
+            rustls::ClientConfig::builder_with_provider(p)
+                .with_protocol_versions(rustls::ALL_VERSIONS)
+                .map_err(|_| ())
+                .map(|b| {
+                    b.with_root_certificates(rustls::RootCertStore::empty())
+                        .with_no_client_auth()
+                })
         };
-        slot.as_ref().map_err(|()| CatalogFailure::Transport)
+        let plain = url.starts_with("http://");
+        let tls = || crate::provider::http::shared_tls().cloned().map_err(|_| ());
+        if proxy.is_some() {
+            // The proxy itself may require TLS even for an HTTP endpoint.
+            return tls()
+                .and_then(|t| build(t, proxy))
+                .map_err(|()| CatalogFailure::Transport);
+        }
+        let slot = if plain {
+            HTTP.get_or_init(|| build(plain_tls()?, None))
+        } else {
+            HTTPS.get_or_init(|| build(tls()?, None))
+        };
+        slot.clone().map_err(|()| CatalogFailure::Transport)
     }
 
     pub fn models_resource_url(
@@ -1642,12 +1683,13 @@ pub mod catalog_discovery {
             );
             crate::provider::http::insert_headers(&mut headers, ah)
                 .map_err(|_| CatalogFailure::UnsafeUrl)?;
-            Ok((discovery_client(&ep)?, ep))
+            Ok((discovery_client(&ep, req.proxy.as_deref())?, ep))
         })();
         let (client, endpoint) = match setup {
             Ok(v) => v,
             Err(error) => return ProviderDiscoveryOutcome::Failed { error },
         };
+        let client = &client;
         run_paginated(auth, (), |(), cursor| {
             let (ep, h) = (&endpoint, &headers);
             async move {
@@ -1696,6 +1738,8 @@ pub mod oauth {
         pub loopback: bool,
         pub browser: Option<bool>,
         pub timeout: Duration,
+        /// Shows the flow's steps to the person and collects their answers.
+        pub interaction: Arc<dyn crate::provider::login::LoginInteraction>,
     }
 
     impl fmt::Debug for OAuthCredential {
@@ -1758,6 +1802,11 @@ pub mod oauth {
 
     #[async_trait]
     pub trait OAuthHttpClient: Send + Sync {
+        /// The `http(s)://` proxy this client sends through, for flows that
+        /// do their own HTTP (a bundle process) and must use the same one.
+        fn proxy(&self) -> Option<&str> {
+            None
+        }
         async fn post_form(
             &self,
             url: &str,
@@ -1772,15 +1821,27 @@ pub mod oauth {
 
     pub struct ReqwestOAuthHttpClient {
         client: reqwest::Client,
+        proxy: Option<String>,
     }
     impl ReqwestOAuthHttpClient {
         pub fn new() -> Result<Self, OAuthError> {
+            Self::with_proxy(None)
+        }
+
+        /// A client that sends through `proxy` (`http://` or `https://`)
+        /// instead of the environment's proxy; `None` is [`Self::new`].
+        ///
+        /// * `proxy` - the provider's configured proxy URL.
+        pub fn with_proxy(proxy: Option<&str>) -> Result<Self, OAuthError> {
+            let builder = reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none());
             Ok(Self {
-                client: reqwest::Client::builder()
-                    .timeout(Duration::from_secs(30))
-                    .redirect(reqwest::redirect::Policy::none())
+                client: crate::provider::apply_proxy(builder, proxy)
+                    .map_err(OAuthError::Config)?
                     .build()
                     .map_err(|e| OAuthError::Network(e.to_string()))?,
+                proxy: proxy.map(|p| p.trim().to_owned()),
             })
         }
 
@@ -1816,6 +1877,9 @@ pub mod oauth {
 
     #[async_trait]
     impl OAuthHttpClient for ReqwestOAuthHttpClient {
+        fn proxy(&self) -> Option<&str> {
+            self.proxy.as_deref()
+        }
         async fn post_form(
             &self,
             u: &str,
@@ -1837,6 +1901,10 @@ pub mod oauth {
         fn default_base_url(&self) -> &str;
         fn default_model(&self) -> &str;
         fn supports_loopback(&self) -> bool {
+            false
+        }
+        /// Whether sign-in requires a browser on the server's machine.
+        fn requires_loopback(&self) -> bool {
             false
         }
         fn supports_revoke(&self) -> bool {

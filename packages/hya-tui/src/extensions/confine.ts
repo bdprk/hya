@@ -38,7 +38,24 @@ function confineLinux(): (path: Buffer, argv: Buffer, envp: Buffer) => number {
 }
 function confineDarwin(): (path: Buffer, argv: Buffer, envp: Buffer) => number {
   let sb; try { sb = dlopen("/usr/lib/libsandbox.1.dylib", { sandbox_init: { args: [FFIType.ptr, FFIType.u64, FFIType.ptr], returns: FFIType.i32 } }) } catch (e) { unavailable(`libsandbox unavailable: ${e instanceof Error ? e.message : String(e)}`) }
-  const libc = dlopen("/usr/lib/libSystem.B.dylib", { execve: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 }, __error: { args: [], returns: FFIType.ptr } }), paths = ["/usr/lib", "/usr/share", "/System", "/Library/Apple", "/private/var/db", "/dev", dirname(dirname(executable)), ...readable].map((p) => `(subpath ${JSON.stringify(p)})`).join(" "), profile = `(version 1)(deny default)(allow process-exec (literal ${JSON.stringify(executable)}))(allow process-fork)(allow signal (target self))(allow sysctl-read)(allow mach-lookup)(allow ipc-posix-shm)(allow file-read-metadata)(allow file-read* (literal "/") ${paths})(allow file-write* (literal "/dev/null"))`, err = Buffer.alloc(8)
+  const libc = dlopen("/usr/lib/libSystem.B.dylib", { execve: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.i32 }, __error: { args: [], returns: FFIType.ptr } })
+  // Mirror the native macOS profile in hya-backend/src/confine.rs.
+  const exe = JSON.stringify(executable), paths = readable.map((p) => `(subpath ${JSON.stringify(p)})`).join(" ")
+  const profile = `(version 1)
+    (deny default)
+    (allow process-exec (literal ${exe}))
+    (allow process-fork)
+    (allow signal (target self))
+    (allow sysctl-read)
+    (allow mach-lookup)
+    (allow ipc-posix-shm)
+    (allow file-read-metadata)
+    (allow file-read* (literal "/") (literal ${exe})
+      (subpath "/usr/lib") (subpath "/usr/share") (subpath "/System")
+      (subpath "/Library/Apple") (subpath "/private/var/db") (subpath "/dev")
+      ${paths})
+    (allow file-write* (literal "/dev/null"))`
+  const err = Buffer.alloc(8)
   if (sb!.symbols.sandbox_init(ptr(Buffer.from(`${profile}\0`)), 0n, ptr(err)) !== 0) { const msg = err.readBigUInt64LE(0); unavailable(`sandbox_init failed: ${msg ? new CString(Number(msg)).toString() : "unknown error"}`) }
   return (p, a, e) => { libc.symbols.execve(ptr(p), ptr(a), ptr(e)); return new Int32Array(toArrayBuffer(libc.symbols.__error()!, 0, 4))[0] ?? -1 }
 }

@@ -5,11 +5,11 @@
 //! process that started it. Descendants inherit it, including ones that
 //! double-forked or called `setsid` to leave the process group.
 //!
-//! On Linux two mechanisms use the marker, both only in the `hya` binary
+//! On Linux and macOS two mechanisms use the marker, both only in the `hya` binary
 //! (after [`enable`]); a library or test host only sets the marker:
 //!
 //! - **Watchdog.** Before the first tool process starts, hya starts
-//!   `hya __reap-tools <owner>` in its own session. It waits on a pidfd for
+//!   `hya __reap-tools <owner>` in its own session. It waits for
 //!   the owner to exit, however it exits (including `SIGKILL`, the OOM
 //!   killer, or a crash), then kills every process of the same user that
 //!   carries that owner's marker.
@@ -18,7 +18,7 @@
 //!   kills processes of the same user whose marker names an owner that is no
 //!   longer running, then exits. It catches what the watchdog could not, for
 //!   example when the watchdog was killed too. A separate process outlives a
-//!   short `hya exec`, and a `/proc` read that blocks stalls no hya thread.
+//!   short `hya exec`, and a blocked process inspection stalls no hya thread.
 //!
 //! `PR_SET_PDEATHSIG` is not used: it fires when the *thread* that spawned
 //! the child exits, not the process, so a retiring Tokio thread would kill
@@ -28,8 +28,8 @@
 //! A process is signalled only if it carries a marker, belongs to the same
 //! user, lives in the same PID namespace, and its owner is not running (PID
 //! and start time are compared, so a reused PID does not count as the
-//! owner). The kill pins the process with a pidfd and rechecks its start
-//! time and marker first.
+//! owner). The kill pins the process with a pidfd (Linux) or an audit
+//! token (macOS) and rechecks its start time and marker first.
 
 /// Environment variable that names the hya process owning a tool process.
 pub const OWNER_ENV: &str = "HYA_TOOL_OWNER";
@@ -44,8 +44,10 @@ pub const ORPHANS_ARG: &str = "orphans";
 /// Only the `hya` binary calls this: the watchdog re-executes the current
 /// executable, which must be `hya`.
 pub fn enable() {
-    #[cfg(target_os = "linux")]
-    linux::ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(target_os = "macos")]
+    super::darwin::isolate_inherited_markers();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    tracked::ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Run the watchdog or the startup sweep and exit when the process was
@@ -56,12 +58,12 @@ pub fn maybe_run_watchdog() {
     if args.next().as_deref() != Some(std::ffi::OsStr::new(WATCHDOG_ARG)) {
         return;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let code = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
-        Some(ORPHANS_ARG) => linux::sweep_orphans(),
-        a => a.and_then(linux::Owner::parse).map_or(2, linux::watch),
+        Some(ORPHANS_ARG) => tracked::sweep_orphans(),
+        a => a.and_then(tracked::Owner::parse).map_or(2, tracked::watch),
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let code = 2;
     std::process::exit(code);
 }
@@ -69,51 +71,87 @@ pub fn maybe_run_watchdog() {
 /// Start, once per process, a helper that kills tool processes left by hya
 /// processes that are no longer running. Does nothing unless [`enable`] ran.
 pub fn sweep_orphans_in_background() {
-    #[cfg(target_os = "linux")]
-    linux::sweep_in_background();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    tracked::sweep_in_background();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn mark_environment(
+    cmd: &mut tokio::process::Command,
+    owner: tracked::Owner,
+    scope: Option<u64>,
+) {
+    cmd.env(OWNER_ENV, owner.encode());
+    if let Some(id) = scope {
+        cmd.env(CAPTURE_SCOPE_ENV, format!("{}-{id}", owner.pid));
+    }
 }
 
 /// Mark `cmd` as a tool process of this hya process and make sure the
 /// watchdog runs before it starts.
-pub(super) fn mark(cmd: &mut tokio::process::Command) {
-    #[cfg(target_os = "linux")]
-    if let Some(me) = linux::Identity::current() {
-        linux::ensure_watchdog(me);
-        cmd.env(OWNER_ENV, me.owner.encode());
+pub(super) fn mark(
+    cmd: &mut tokio::process::Command,
+    scope: Option<u64>,
+) -> Option<std::sync::Arc<std::os::fd::OwnedFd>> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(me) = tracked::Identity::current() {
+        tracked::ensure_watchdog(me);
+        mark_environment(cmd, me.owner, scope);
+        #[cfg(target_os = "macos")]
+        match super::darwin::mark(cmd, me.owner, scope) {
+            Ok(fd) => return Some(fd),
+            Err(error) => {
+                tracing::warn!(%error, "failed to mark tool descriptor for protected executables")
+            }
+        }
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = cmd;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = (cmd, scope);
+    None
 }
 
-#[cfg(target_os = "linux")]
-pub(super) mod linux {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) mod tracked {
+    #[cfg(target_os = "macos")]
+    use super::super::darwin;
+    #[cfg(target_os = "linux")]
     use super::super::process_group::{ProcStat, open_pidfd};
     use super::{ORPHANS_ARG, OWNER_ENV, WATCHDOG_ARG};
+    #[cfg(target_os = "linux")]
     use std::os::fd::AsRawFd as _;
+    #[cfg(target_os = "linux")]
     use std::os::unix::fs::MetadataExt as _;
+    #[cfg(target_os = "linux")]
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicBool;
-    use std::sync::{Mutex, OnceLock, mpsc};
+    #[cfg(target_os = "linux")]
+    use std::sync::mpsc;
+    use std::sync::{Mutex, OnceLock};
+    #[cfg(target_os = "linux")]
     use std::time::Duration;
 
     pub(super) static ENABLED: AtomicBool = AtomicBool::new(false);
+    #[cfg(target_os = "linux")]
     const PROC: &str = "/proc";
     /// Debug builds only: comma-separated markers; the startup sweep then
     /// handles only these owners.
     #[cfg(debug_assertions)]
     const TEST_SWEEP_OWNERS: &str = "HYA_TEST_SWEEP_OWNERS";
-    /// Passes over `/proc` that still found a process to kill, at most.
+    /// Passes over the process table that still found a process to kill, at most.
     /// Repeating catches children forked while a pass ran.
-    const MAX_PASSES: usize = 50;
+    pub(crate) const MAX_PASSES: usize = 50;
     /// How long one `environ` read may block before the sweep skips the process.
+    #[cfg(target_os = "linux")]
     const ENV_TIMEOUT: Duration = Duration::from_secs(1);
     /// Stuck `environ` readers after which a sweep stops reading environments.
+    #[cfg(target_os = "linux")]
     const MAX_ABANDONED: usize = 8;
     /// `PF_EXITING` in `/proc/<pid>/stat` flags: the process is exiting.
+    #[cfg(target_os = "linux")]
     pub(crate) const PF_EXITING: u32 = 0x4;
 
     /// A hya process: its PID namespace, PID, and start time (clock ticks
-    /// after boot, `/proc/<pid>/stat` field 22).
+    /// after boot on Linux, epoch microseconds on macOS).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct Owner {
         pub(crate) ns: u64,
@@ -146,6 +184,7 @@ pub(super) mod linux {
         }
 
         /// Whether the owner still runs: same PID, same start time, not a zombie.
+        #[cfg(target_os = "linux")]
         pub(crate) fn alive(&self, proc: &Path) -> bool {
             ProcStat::read(&proc.join(self.pid.to_string()))
                 .is_some_and(|s| s.live && s.start == self.start)
@@ -165,6 +204,11 @@ pub(super) mod linux {
     impl Identity {
         pub(crate) fn current() -> Option<Self> {
             static ME: OnceLock<Option<Identity>> = OnceLock::new();
+            #[cfg(target_os = "macos")]
+            {
+                *ME.get_or_init(darwin::identity)
+            }
+            #[cfg(target_os = "linux")]
             *ME.get_or_init(|| {
                 let proc = Path::new(PROC);
                 let ns = std::fs::read_link(proc.join("self/ns/pid")).ok()?;
@@ -198,14 +242,14 @@ pub(super) mod linux {
         Kill(Owner),
     }
 
-    /// Decide about process `pid` owned by `uid` with environment `env`.
+    /// Decide about process `pid` owned by `uid` with marker `owner`.
     /// `select` limits which owners this sweep handles; `alive` tells
     /// whether an owner still runs.
     pub(crate) fn verdict(
         me: &Identity,
         pid: u32,
         uid: u32,
-        env: &[u8],
+        owner: Option<Owner>,
         select: impl Fn(&Owner) -> bool,
         alive: impl Fn(&Owner) -> bool,
     ) -> Verdict {
@@ -215,7 +259,7 @@ pub(super) mod linux {
         if uid != me.uid {
             return Verdict::Skip("other user");
         }
-        let Some(owner) = Owner::in_environ(env) else {
+        let Some(owner) = owner else {
             return Verdict::Skip("no marker");
         };
         if owner.ns != me.owner.ns {
@@ -235,6 +279,7 @@ pub(super) mod linux {
 
     /// Kill the processes under `proc` that [`verdict`] selects, repeating
     /// until a pass finds none. Returns how many were signalled.
+    #[cfg(target_os = "linux")]
     pub(crate) fn sweep(proc: &Path, me: &Identity, select: impl Fn(&Owner) -> bool) -> usize {
         let (mut total, mut env) = (0, EnvReader::default());
         for _ in 0..MAX_PASSES {
@@ -248,6 +293,7 @@ pub(super) mod linux {
         total
     }
 
+    #[cfg(target_os = "linux")]
     fn sweep_once(
         proc: &Path,
         me: &Identity,
@@ -279,7 +325,10 @@ pub(super) mod linux {
             let Some(vars) = env.read(&path) else {
                 continue;
             };
-            let Verdict::Kill(owner) = verdict(me, pid, uid, &vars, select, |o| o.alive(proc))
+            let Verdict::Kill(owner) =
+                verdict(me, pid, uid, Owner::in_environ(&vars), select, |o| {
+                    o.alive(proc)
+                })
             else {
                 continue;
             };
@@ -300,6 +349,7 @@ pub(super) mod linux {
     }
 
     /// Requests to and replies from an [`EnvReader`] thread.
+    #[cfg(target_os = "linux")]
     type EnvHelper = (mpsc::Sender<PathBuf>, mpsc::Receiver<Option<Vec<u8>>>);
 
     /// Reads `/proc/<pid>/environ` on a helper thread with a time limit.
@@ -310,12 +360,14 @@ pub(super) mod linux {
     /// read indefinitely; this is also what makes `ps` hang. After
     /// [`ENV_TIMEOUT`] the stuck helper is abandoned (the wait is killable and
     /// ends with this process) and the next read starts a new one.
+    #[cfg(target_os = "linux")]
     #[derive(Default)]
     pub(crate) struct EnvReader {
         helper: Option<EnvHelper>,
         abandoned: usize,
     }
 
+    #[cfg(target_os = "linux")]
     impl EnvReader {
         pub(crate) fn read(&mut self, proc_pid: &Path) -> Option<Vec<u8>> {
             if self.abandoned >= MAX_ABANDONED {
@@ -354,6 +406,7 @@ pub(super) mod linux {
 
     /// `SIGKILL` `pid` if `still` holds once a pidfd pins it, so a reused PID
     /// cannot receive the signal. Returns whether it was signalled.
+    #[cfg(target_os = "linux")]
     fn kill_pinned(pid: u32, still: impl FnOnce() -> bool) -> std::io::Result<bool> {
         let fd = match open_pidfd(pid) {
             Ok(fd) => fd,
@@ -418,16 +471,18 @@ pub(super) mod linux {
             .map(|v| v.split(',').filter_map(Owner::parse).collect());
         #[cfg(not(debug_assertions))]
         let only: Option<Vec<Owner>> = None;
-        sweep(Path::new(PROC), &me, |o| {
-            only.as_ref().is_none_or(|l| l.contains(o))
-        });
+        sweep_selected(&me, |o| only.as_ref().is_none_or(|l| l.contains(o)));
         0
     }
 
     /// Start `hya __reap-tools <arg>` in its own session, so terminal
     /// signals and a kill of hya's process group do not reach it.
     fn spawn_helper(arg: &str, drop_marker: bool) -> std::io::Result<std::process::Child> {
-        let mut cmd = std::process::Command::new("/proc/self/exe");
+        #[cfg(target_os = "linux")]
+        let exe = "/proc/self/exe";
+        #[cfg(target_os = "macos")]
+        let exe = std::env::current_exe()?;
+        let mut cmd = std::process::Command::new(exe);
         cmd.arg(WATCHDOG_ARG)
             .arg(arg)
             .current_dir("/")
@@ -472,20 +527,30 @@ pub(super) mod linux {
         }
     }
 
+    fn sweep_selected(me: &Identity, select: impl Fn(&Owner) -> bool) {
+        #[cfg(target_os = "linux")]
+        sweep(Path::new(PROC), me, select);
+        #[cfg(target_os = "macos")]
+        darwin::sweep(me, select);
+    }
+
     /// Watchdog body: wait until `owner` exits, then kill its tool processes.
     pub(crate) fn watch(owner: Owner) -> i32 {
-        let proc = Path::new(PROC);
         let Some(me) = Identity::current() else {
             return 1;
         };
         if me.owner.ns != owner.ns {
             return 2;
         }
-        wait_for_exit(proc, owner);
-        sweep(proc, &me, |o| *o == owner);
+        #[cfg(target_os = "linux")]
+        wait_for_exit(Path::new(PROC), owner);
+        #[cfg(target_os = "macos")]
+        darwin::wait_for_exit(owner);
+        sweep_selected(&me, |o| *o == owner);
         0
     }
 
+    #[cfg(target_os = "linux")]
     fn wait_for_exit(proc: &Path, owner: Owner) {
         let pidfd = open_pidfd(owner.pid).ok();
         // Pinned (or not pinnable): a start time mismatch means it already exited.
@@ -523,7 +588,7 @@ pub(super) mod linux {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::OWNER_ENV;
-    use super::linux::{Identity, Owner, Verdict, sweep, verdict};
+    use super::tracked::{Identity, Owner, Verdict, sweep, verdict};
     use std::os::unix::process::ExitStatusExt as _;
     use std::path::Path;
 
@@ -603,32 +668,32 @@ mod tests {
         let dead = |_: &Owner| false;
         let live = |_: &Owner| true;
         assert_eq!(
-            verdict(&me, 300, 1000, &env(DEAD), all, dead),
+            verdict(&me, 300, 1000, Some(DEAD), all, dead),
             Verdict::Kill(DEAD)
         );
         assert_eq!(
-            verdict(&me, 300, 1000, &env(DEAD), all, live),
+            verdict(&me, 300, 1000, Some(DEAD), all, live),
             Verdict::Skip("owner running")
         );
         assert_eq!(
-            verdict(&me, 300, 1000, b"PATH=/bin\0", all, dead),
+            verdict(&me, 300, 1000, None, all, dead),
             Verdict::Skip("no marker")
         );
         assert_eq!(
-            verdict(&me, 300, 0, &env(DEAD), all, dead),
+            verdict(&me, 300, 0, Some(DEAD), all, dead),
             Verdict::Skip("other user")
         );
         assert_eq!(
-            verdict(&me, ME.pid, 1000, &env(DEAD), all, dead),
+            verdict(&me, ME.pid, 1000, Some(DEAD), all, dead),
             Verdict::Skip("self")
         );
         let other_ns = Owner { ns: 8, ..DEAD };
         assert_eq!(
-            verdict(&me, 300, 1000, &env(other_ns), all, dead),
+            verdict(&me, 300, 1000, Some(other_ns), all, dead),
             Verdict::Skip("other PID namespace")
         );
         assert_eq!(
-            verdict(&me, 300, 1000, &env(DEAD), |o| *o == ME, dead),
+            verdict(&me, 300, 1000, Some(DEAD), |o| *o == ME, dead),
             Verdict::Skip("not selected")
         );
         let nested = Identity {
@@ -636,7 +701,7 @@ mod tests {
             ..me
         };
         assert_eq!(
-            verdict(&nested, 300, 1000, &env(DEAD), all, dead),
+            verdict(&nested, 300, 1000, Some(DEAD), all, dead),
             Verdict::Skip("owner of this process")
         );
     }
@@ -649,13 +714,13 @@ mod tests {
         let alive = |o: &Owner| o.alive(p);
         stat(p, DEAD.pid, 'S', DEAD.start);
         assert_eq!(
-            verdict(&me, 300, 1000, &env(DEAD), |_| true, alive),
+            verdict(&me, 300, 1000, Some(DEAD), |_| true, alive),
             Verdict::Skip("owner running")
         );
         // The owner's PID now belongs to a younger process.
         stat(p, DEAD.pid, 'S', DEAD.start + 10);
         assert_eq!(
-            verdict(&me, 300, 1000, &env(DEAD), |_| true, alive),
+            verdict(&me, 300, 1000, Some(DEAD), |_| true, alive),
             Verdict::Kill(DEAD)
         );
     }

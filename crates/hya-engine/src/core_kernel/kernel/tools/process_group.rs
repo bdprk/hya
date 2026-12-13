@@ -1,10 +1,11 @@
 //! Unix process group supervision for Bash calls.
 
+use super::bash::Output;
 use super::tool_owner;
 use crate::tool::ToolError;
 use crate::tool::deadline::{self, RunDeadline};
 use hya_native_v3_wire::domain::JobEndReason;
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{ExitStatus, Stdio};
@@ -35,13 +36,13 @@ pub struct CaptureSummary {
 
 struct Capture {
     pipe: AsyncFd<File>,
-    file: Option<File>,
+    output: Output,
     total: u64,
     limit: u64,
 }
 
 impl Capture {
-    fn new(file: File, limit: u64) -> io::Result<(Self, std::io::PipeWriter)> {
+    fn new(output: Output, limit: u64) -> io::Result<(Self, std::io::PipeWriter)> {
         let (read, write) = io::pipe()?;
         // The child needs blocking stdout/stderr. Only change the read end's flags.
         let fd = read.as_raw_fd();
@@ -55,7 +56,7 @@ impl Capture {
         Ok((
             Self {
                 pipe,
-                file: Some(file),
+                output,
                 total: 0,
                 limit,
             },
@@ -73,9 +74,7 @@ impl Capture {
 
     fn record(&mut self, bytes: &[u8]) -> io::Result<()> {
         let keep = (self.limit - self.total).min(bytes.len() as u64) as usize;
-        if let Some(file) = &mut self.file {
-            file.write_all(&bytes[..keep])?;
-        }
+        self.output.record(&bytes[..keep])?;
         self.total += bytes.len() as u64;
         Ok(())
     }
@@ -105,16 +104,25 @@ impl Capture {
                 Err(e) => return Err(e),
             }
         }
-        self.file.take();
         Ok(())
     }
 }
 
-pub struct BudgetGroup(Child, u32, bool);
+enum Leader {
+    Tokio(Child),
+    #[cfg(target_os = "macos")]
+    Native,
+}
+
+pub struct BudgetGroup(Leader, u32, bool);
 impl Drop for BudgetGroup {
     fn drop(&mut self) {
         if self.2 {
             let _ = signal_group(self.1, libc::SIGKILL);
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(self.0, Leader::Native) {
+            super::darwin::spawn::reap(self.1);
         }
     }
 }
@@ -125,37 +133,60 @@ impl BudgetGroup {
     }
 
     pub async fn run(
+        cmd: Command,
+        dl: Option<&RunDeadline>,
+        cancel: &CancellationToken,
+        timer: impl Future<Output = ()> + Send + 'static,
+        capture: (File, u64),
+    ) -> Result<(GroupOutcome, CaptureSummary), ToolError> {
+        Self::run_foreground(cmd, dl, cancel, timer, (Output::File(capture.0), capture.1))
+            .await
+            .map(|(outcome, summary, _)| (outcome, summary))
+    }
+
+    pub(super) async fn run_foreground(
         mut cmd: Command,
         dl: Option<&RunDeadline>,
         cancel: &CancellationToken,
         timer: impl Future<Output = ()> + Send + 'static,
-        (file, limit): (File, u64),
-    ) -> Result<(GroupOutcome, CaptureSummary), ToolError> {
+        (output, limit): (Output, u64),
+    ) -> Result<(GroupOutcome, CaptureSummary, Output), ToolError> {
         let (shutdown, reg) = deadline::register_job(dl)?;
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        let (mut capture, write) = Capture::new(file, limit)?;
-        cmd.stdout(Stdio::from(write.try_clone()?))
-            .stderr(Stdio::from(write));
-        #[cfg(target_os = "linux")]
-        let marker = {
-            // Descendants can reparent when the shell exits. Keep proof of the invocation.
-            let marker = capture_marker();
-            cmd.env(tool_owner::CAPTURE_SCOPE_ENV, &marker);
-            marker
-        };
+        #[cfg(target_os = "macos")]
+        let builtin_shell = matches!(output, Output::Inline(_));
+        let (mut capture, write) = Capture::new(output, limit)?;
+        // Descendants can reparent when the shell exits. Keep proof of the invocation.
+        let marker = capture_marker();
         #[cfg(target_os = "linux")]
         let pipe_link = std::fs::read_link(format!("/proc/self/fd/{}", capture.pipe.as_raw_fd()))?;
-        tool_owner::mark(&mut cmd);
-        let child = cmd.process_group(0).spawn()?;
-        drop(cmd);
-        let pgid = child
-            .id()
-            .ok_or_else(|| io::Error::other("spawned Bash has no PID"))?;
-        let g = Self(child, pgid, true);
+        let _descriptor = tool_owner::mark(&mut cmd, Some(marker));
+        #[cfg(target_os = "macos")]
+        let scope =
+            super::darwin::WriterScope::new(marker, capture.pipe.as_raw_fd(), _descriptor.clone());
+        let spawn = |mut cmd: Command, write: io::PipeWriter| -> io::Result<Self> {
+            #[cfg(target_os = "macos")]
+            if builtin_shell && let Some(fd) = _descriptor {
+                let pid =
+                    super::darwin::spawn::shell(cmd.as_std(), write.as_raw_fd(), fd.as_raw_fd())?;
+                return Ok(Self(Leader::Native, pid, true));
+            }
+            cmd.stdout(Stdio::from(write.try_clone()?))
+                .stderr(Stdio::from(write));
+            let child = cmd.process_group(0).spawn()?;
+            let pgid = child
+                .id()
+                .ok_or_else(|| io::Error::other("spawned Bash has no PID"))?;
+            Ok(Self(Leader::Tokio(child), pgid, true))
+        };
+        let g = spawn(cmd, write)?;
+        let pgid = g.1;
         #[cfg(target_os = "linux")]
-        let scope = WriterScope::new(pgid, marker, pipe_link)?;
+        let scope = WriterScope::new(pgid, format!("{}-{marker}", std::process::id()), pipe_link)?;
+        #[cfg(target_os = "macos")]
+        let scope = scope.with_leader(pgid);
         let gcancel = cancel.child_token();
         let guard = gcancel.clone().drop_guard();
         let (reply, result) = oneshot::channel();
@@ -190,8 +221,10 @@ impl BudgetGroup {
                     .finish(&mut buf)
                     .map(|()| (GroupOutcome::Finished(status), capture.summary()))
                     .map_err(Into::into);
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 let fg = match fg {
+                    #[cfg(target_os = "macos")]
+                    Ok(result) if scope.finished_alone() => Ok(result),
                     Ok((outcome, mut summary)) => {
                         let scope = scope.clone();
                         tokio::task::spawn_blocking(move || scope.has_live_descendants())
@@ -207,13 +240,16 @@ impl BudgetGroup {
                 // Keep the exited leader unreaped until the scan finishes so its group ID stays reserved.
                 g.reap().await;
                 let finished = fg.is_ok();
-                let _ = reply.send(fg);
+                // The pipe can stay open after the leader exits. Hand off its
+                // captured prefix now and discard any later writes.
+                let output = std::mem::take(&mut capture.output);
+                let _ = reply.send(fg.map(|(outcome, summary)| (outcome, summary, output)));
                 drop(tokens);
                 if !finished {
                     return;
                 }
                 match capture.drain(&mut buf).await {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
                     Ok(()) if capture.summary().capped => scope.stop(false).await,
                     Ok(()) => {}
                     Err(e) => {
@@ -228,9 +264,10 @@ impl BudgetGroup {
                     }
                     Ok(outcome)
                 });
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 scope.stop(true).await;
                 let summary = capture.summary();
+                let output = std::mem::take(&mut capture.output);
                 drop(capture);
                 let stop = match stop {
                     Ok(_) => wait_for_group_stop(pgid).await,
@@ -240,7 +277,7 @@ impl BudgetGroup {
                 drop(tokens);
                 let _ = reply.send(fg.and_then(|outcome| {
                     stop?;
-                    Ok((outcome, summary))
+                    Ok((outcome, summary, output))
                 }));
                 g.reap().await;
             }
@@ -276,14 +313,14 @@ impl BudgetGroup {
             (CancellationToken::new(), None, None)
         } else {
             let (shutdown, reg) = deadline::register_job(dl)?;
-            tool_owner::mark(&mut cmd);
+            tool_owner::mark(&mut cmd, None);
             (shutdown, Some(reg), dl.map(|d| now + d.remaining()))
         };
         let child = cmd.spawn()?;
         let pgid = child
             .id()
             .ok_or_else(|| io::Error::other("spawned Bash has no PID"))?;
-        let mut g = Self(child, pgid, !service);
+        let mut g = Self(Leader::Tokio(child), pgid, !service);
         let life = lifetime.map(|l| now + l);
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
@@ -295,7 +332,11 @@ impl BudgetGroup {
                 () = async { match end { Some(e) => tokio::time::sleep_until(e).await, None => std::future::pending().await } } => Err(JobEndReason::Budget),
                 () = async { match life { Some(e) => tokio::time::sleep_until(e).await, None => std::future::pending().await } } => Err(JobEndReason::TimedOut),
                 s = async {
-                    let s = g.0.wait().await?;
+                    let s = match &mut g.0 {
+                        Leader::Tokio(child) => child.wait().await?,
+                        #[cfg(target_os = "macos")]
+                        Leader::Native => return Err(io::Error::other("native foreground shell in background job")),
+                    };
                     while signal_group(pgid, 0)? && tokio::task::spawn_blocking(move || group_live(pgid)).await.map_err(io::Error::other)? {
                         tokio::time::sleep(POLL).await;
                     }
@@ -326,7 +367,13 @@ impl BudgetGroup {
 
     async fn reap(mut self) {
         self.detach();
-        let _ = self.0.wait().await;
+        match &mut self.0 {
+            Leader::Tokio(child) => {
+                let _ = child.wait().await;
+            }
+            #[cfg(target_os = "macos")]
+            Leader::Native => {} // Reaped in Drop.
+        }
     }
 
     async fn stop(self) -> io::Result<()> {
@@ -361,15 +408,10 @@ async fn wait_for_group_stop(pgid: u32) -> io::Result<()> {
     .map_err(io::Error::other)?
 }
 
-#[cfg(target_os = "linux")]
-fn capture_marker() -> String {
+pub(super) fn capture_marker() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!(
-        "{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 #[cfg(target_os = "linux")]
@@ -398,7 +440,7 @@ impl WriterScope {
 
     fn has_live_descendants(&self) -> bool {
         use std::os::unix::fs::MetadataExt as _;
-        use tool_owner::linux::{EnvReader, Identity, Owner, PF_EXITING};
+        use tool_owner::tracked::{EnvReader, Identity, Owner, PF_EXITING};
 
         let Some(me) = Identity::current() else {
             return false;
@@ -557,6 +599,13 @@ pub(super) fn open_pidfd(pid: u32) -> io::Result<std::os::fd::OwnedFd> {
 }
 
 async fn wait_leader(pgid: u32) -> io::Result<ExitStatus> {
+    #[cfg(target_os = "macos")]
+    if let Ok(queue) = super::darwin::exit_queue(pgid)
+        && let Ok(fd) = AsyncFd::with_interest(queue, Interest::READABLE)
+        && peek_exit(pgid)?.is_none()
+    {
+        let _ready = fd.readable().await?;
+    }
     #[cfg(target_os = "linux")]
     let afd = open_pidfd(pgid).ok().and_then(|fd| {
         tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE).ok()
@@ -588,6 +637,9 @@ fn signal_group(pgid: u32, sig: libc::c_int) -> io::Result<bool> {
     }
     let e = io::Error::last_os_error();
     match e.raw_os_error() {
+        // Darwin reports EPERM when only an unreaped group leader remains.
+        #[cfg(target_os = "macos")]
+        Some(libc::EPERM) if !group_live(pgid as u32) => Ok(false),
         Some(libc::EPERM) if sig == 0 => Ok(true),
         Some(libc::ESRCH) => Ok(false),
         _ => Err(e),
@@ -643,7 +695,11 @@ impl ProcStat {
 }
 
 fn group_live(pgid: u32) -> bool {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        super::darwin::group_live(pgid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         peek_exit(pgid).ok().flatten().is_none()
     }
@@ -669,11 +725,12 @@ fn group_live(pgid: u32) -> bool {
 }
 
 #[cfg(test)]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn writer_scope_matches_only_its_pipe() {
         use std::os::unix::fs::MetadataExt as _;
@@ -706,13 +763,82 @@ mod tests {
             .spawn()
             .unwrap();
         let pgid = child.id().unwrap();
-        let group = BudgetGroup(child, pgid, true);
+        let group = BudgetGroup(Leader::Tokio(child), pgid, true);
+        #[cfg(target_os = "linux")]
         let scope = WriterScope::new(pgid, "missing".into(), Default::default()).unwrap();
+        #[cfg(target_os = "macos")]
+        let scope = super::super::darwin::WriterScope::new(0, -1, None).with_leader(pgid);
 
         assert!(wait_leader(pgid).await.unwrap().success());
         let found = scope.has_live_descendants();
         group.stop().await.unwrap();
         assert!(found, "the foreground group still has a live child");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn native_shell_preserves_script_stdio_and_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        for shell in ["/bin/bash", "sh"] {
+            let mut cmd = Command::new(shell);
+            let script = r#"printf '%s\n' "$0" "$PYTHONUNBUFFERED"
+test ! -t 0 && ! read -r unused || exit 1
+test -n "$HYA_TOOL_OWNER" && test -n "$HYA_CAPTURE_SCOPE" || exit 2
+printf 'stderr\n' >&2
+printf '%s' "$BASH_EXECUTION_STRING" >script
+exit 17"#;
+            cmd.current_dir(dir.path())
+                .env("PYTHONUNBUFFERED", "1")
+                .args(["-c", script]);
+            let (outcome, summary, output) = BudgetGroup::run_foreground(
+                cmd,
+                None,
+                &CancellationToken::new(),
+                tokio::time::sleep(Duration::from_secs(5)),
+                (Output::Inline(Vec::new()), 1024),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(outcome, GroupOutcome::Finished(s) if s.code() == Some(17)));
+            assert!(!summary.leftover);
+            assert!(
+                matches!(output, Output::Inline(bytes) if bytes == format!("{shell}\n1\nstderr\n").as_bytes())
+            );
+            if shell == "/bin/bash" {
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join("script")).unwrap(),
+                    script
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "manual foreground Bash latency measurement"]
+    async fn foreground_shell_latency() {
+        let mut samples = Vec::new();
+        for _ in 0..50 {
+            let mut cmd = Command::new("bash");
+            cmd.args(["-c", "true"]);
+            let now = Instant::now();
+            let (outcome, summary, _) = BudgetGroup::run_foreground(
+                cmd,
+                None,
+                &CancellationToken::new(),
+                tokio::time::sleep(Duration::from_secs(5)),
+                (Output::Inline(Vec::new()), 1024),
+            )
+            .await
+            .unwrap();
+            samples.push(now.elapsed());
+            assert!(matches!(outcome, GroupOutcome::Finished(s) if s.success()));
+            assert!(!summary.leftover);
+        }
+        samples.sort();
+        eprintln!(
+            "50 foreground calls: p50 {:?}, p95 {:?}",
+            samples[24], samples[47]
+        );
     }
 
     #[tokio::test]
