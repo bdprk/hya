@@ -914,19 +914,27 @@ impl BundleRegistry {
     pub async fn snapshot_with_catalogs(
         &self,
     ) -> Result<LoadedBundleRegistrySnapshot, BundleRegistryError> {
-        self.verified_snapshot(
-            None,
-            #[cfg(test)]
-            None,
-        )
-        .await
+        let (generation, bundles, unreadable) = self
+            .verified_snapshot(
+                None,
+                std::convert::identity,
+                #[cfg(test)]
+                None,
+            )
+            .await?;
+        Ok(LoadedBundleRegistrySnapshot {
+            generation,
+            bundles,
+            unreadable,
+        })
     }
 
-    async fn verified_snapshot(
+    async fn verified_snapshot<T: Send + 'static>(
         &self,
         native_cache_dir: Option<PathBuf>,
+        keep: fn(LoadedBundleRegistryRecord) -> T,
         #[cfg(test)] after_capture: Option<&(tokio::sync::Notify, tokio::sync::Notify)>,
-    ) -> Result<LoadedBundleRegistrySnapshot, BundleRegistryError> {
+    ) -> Result<(u64, Vec<T>, Vec<UnreadableBundleRegistryRecord>), BundleRegistryError> {
         let archive_lock = self.lock_archives(false).await?;
         let mut tx = self.pool.begin().await?;
         let generation = Self::generation_in(&mut tx).await?;
@@ -950,6 +958,7 @@ impl BundleRegistry {
             self.archive_cache_dir().map(Path::to_path_buf),
             native_cache_dir,
             archive_lock,
+            keep,
             #[cfg(test)]
             self.trusted_root_dir.clone(),
         )
@@ -961,11 +970,7 @@ impl BundleRegistry {
                 Err(row) => unreadable.push(row),
             }
         }
-        Ok(LoadedBundleRegistrySnapshot {
-            generation,
-            bundles,
-            unreadable,
-        })
+        Ok((generation, bundles, unreadable))
     }
 
     pub async fn install(
@@ -2313,19 +2318,13 @@ impl BundleRegistry {
         ),
         BundleRegistryError,
     > {
-        let snap = self
-            .verified_snapshot(
-                Some(self.native_cache_dir.clone()),
-                #[cfg(test)]
-                None,
-            )
-            .await?;
-        let catalogs = snap
-            .bundles
-            .into_iter()
-            .map(|loaded| loaded.prepared)
-            .collect();
-        Ok((snap.generation, catalogs, snap.unreadable))
+        self.verified_snapshot(
+            Some(self.native_cache_dir.clone()),
+            |loaded| loaded.prepared,
+            #[cfg(test)]
+            None,
+        )
+        .await
     }
 
     /// Display-only catalogs for `hya bundle list`, `search`, and
@@ -3065,16 +3064,14 @@ fn stored_bundle_verifier(
     cached_bundle_verifier().ok().map(|(verifier, _)| verifier)
 }
 
-async fn verify_records_parallel(
+async fn verify_records_parallel<T: Send + 'static>(
     records: Vec<BundleRegistryRecord>,
     archive_cache_dir: Option<PathBuf>,
     native_cache_dir: Option<PathBuf>,
     archive_lock: Option<File>,
+    keep: fn(LoadedBundleRegistryRecord) -> T,
     #[cfg(test)] trusted_root_dir: Option<PathBuf>,
-) -> Result<
-    Vec<Result<LoadedBundleRegistryRecord, UnreadableBundleRegistryRecord>>,
-    BundleRegistryError,
-> {
+) -> Result<Vec<Result<T, UnreadableBundleRegistryRecord>>, BundleRegistryError> {
     tokio::task::spawn_blocking(move || {
         let _archive_lock = archive_lock;
         let policy = OfficialPolicy::hya_official_bundles();
@@ -3117,11 +3114,13 @@ async fn verify_records_parallel(
                     ),
                 }
             }
-            Ok(LoadedBundleRegistryRecord {
+            // The runtime only keeps the catalog. Drop its raw record as soon
+            // as this worker finishes verifying it.
+            Ok(keep(LoadedBundleRegistryRecord {
                 record,
                 trust_tier,
                 prepared,
-            })
+            }))
         };
         parallel_map(records, verify_one)
     })
@@ -4279,6 +4278,7 @@ mod tests {
             reader.archive_cache_dir().map(Path::to_path_buf),
             None,
             None,
+            std::convert::identity,
             None,
         )
         .await?;
@@ -5519,7 +5519,11 @@ mod tests {
         let snapshot = tokio::spawn({
             let pause = pause.clone();
             let reader = reader.clone();
-            async move { reader.verified_snapshot(None, Some(&pause)).await }
+            async move {
+                reader
+                    .verified_snapshot(None, std::convert::identity, Some(&pause))
+                    .await
+            }
         });
         tokio::time::timeout(Duration::from_secs(5), pause.0.notified()).await?;
         let (_, _, replacement, _) = archive_fixture("1.1.0");
@@ -5542,9 +5546,10 @@ mod tests {
         assert!(!upgrade.is_finished());
         pause.1.notify_one();
 
-        let old = tokio::time::timeout(Duration::from_secs(5), snapshot).await???;
-        assert_eq!(old.generation, 1);
-        assert_eq!(old.bundles[0].trust_tier, TrustTier::Official);
+        let (generation, bundles, _) =
+            tokio::time::timeout(Duration::from_secs(5), snapshot).await???;
+        assert_eq!(generation, 1);
+        assert_eq!(bundles[0].trust_tier, TrustTier::Official);
         tokio::time::timeout(Duration::from_secs(5), upgrade).await???;
         assert!(!archive_path.exists());
         Ok(())
