@@ -1382,7 +1382,7 @@ async fn bash_spill_preserves_all_bytes_and_reports_the_head_and_tail() {
     );
     let output = result["output"].as_str().unwrap();
     assert!(output.starts_with("HEAD"));
-    assert!(output.contains("72400 bytes omitted here"));
+    assert!(output.contains("90400 bytes omitted here"));
     assert!(output.ends_with("TAIL\n[exit code: 0]"));
 }
 

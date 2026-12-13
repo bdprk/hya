@@ -45,8 +45,9 @@ The built-in `bash` tool defaults to a 120-second timeout. To allow a longer com
 command's process group, closes the capture pipe, and returns the stdout and stderr
 captured so far with a timeout message. In tool results, `exit_code` is `null`,
 `timed_out` contains the explanation, and `metadata.timedOut` is `true`. Results
-above 30,000 bytes include an excerpt and a path to the full output in
-`.hya/tool-output/`. Bash removes these output files after 7 days. If `.hya` or
+above 12,000 bytes show the first 4,000 and last 8,000 bytes with an omitted-byte
+count and a path to the full output in `.hya/tool-output/`. Bash removes these
+output files after 7 days. If `.hya` or
 `.hya/tool-output` is a symlink, Bash writes nothing through it: the full output
 stays in an owner-only (`0700` directory, `0600` file) temporary file in the OS
 temporary directory, and `metadata.outputPath` points there. Bash does not remove
