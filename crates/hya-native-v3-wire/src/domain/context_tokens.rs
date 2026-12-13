@@ -215,18 +215,55 @@ impl TokenAccounting {
             .zip(r)
             .map(|(m, idx)| match m {
                 Message::System { content, .. } => self.ct(content),
-                Message::User { parts, .. } | Message::Assistant { parts, .. } => parts
-                    .iter()
-                    .map(|p| match (p, pol) {
-                        (Part::Reasoning { .. }, Some(pl)) if !pl.replays(turn, idx, p) => 0,
-                        (Part::Reasoning { provider_data, .. }, Some(Policy::ProviderData)) => {
-                            self.opt_json(provider_data)
+                Message::User { parts, .. } | Message::Assistant { parts, .. } => {
+                    let mut reasoning = match m {
+                        Message::Assistant {
+                            tokens: Some(t), ..
+                        } if self.mode != TokenAccountingMode::Estimate
+                            && !t.reasoning_unknown
+                            && t.reasoning > 0 =>
+                        {
+                            usize::try_from(t.reasoning).ok()
                         }
-                        _ => self.est_part(p, &img),
-                    })
-                    .sum(),
+                        _ => None,
+                    };
+                    parts
+                        .iter()
+                        .map(|p| match (p, pol) {
+                            (Part::Reasoning { .. }, Some(pl)) if !pl.replays(turn, idx, p) => 0,
+                            (
+                                Part::Reasoning {
+                                    provider_data: Some(data),
+                                    ..
+                                },
+                                Some(Policy::ProviderData),
+                            ) => self.provider_data_tokens(data, &mut reasoning),
+                            _ => self.est_part(p, &img),
+                        })
+                        .sum()
+                }
             })
             .sum()
+    }
+
+    fn provider_data_tokens(&self, data: &Value, reasoning: &mut Option<usize>) -> usize {
+        if let Some(total) = reasoning
+            && let Some(fields) = data.as_object()
+            && data["type"] == "reasoning"
+            && data["encrypted_content"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        {
+            // The provider meters reasoning for the whole message. Count it once
+            // across encrypted items, retaining the cost of their visible metadata.
+            let metadata = fields
+                .iter()
+                .filter(|(key, _)| *key != "encrypted_content")
+                .map(|(key, value)| self.ct(key) + self.json(value))
+                .sum();
+            return std::mem::take(total).saturating_add(metadata);
+        }
+        self.json(data)
     }
 
     fn in_use(&self, msgs: &[Message], rep: bool, pol: Option<Policy>) -> TokenCount {

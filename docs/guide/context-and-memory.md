@@ -53,6 +53,13 @@ Because the todo list lives in durable session state rather than getting buried 
 
 ## Automatic compaction at 80%
 
+On routes that replay encrypted reasoning, the default `auto` accounting uses the
+provider's known reasoning token total once per assistant message. This avoids
+folding a turn early because its encrypted representation is large. Hya still
+counts visible metadata and tool results and sends the original reasoning items.
+Without a usable total, or with `token_accounting = "estimate"`, the local estimate
+includes the encrypted payload.
+
 You don't need to throw away a session when the `ctx` bar fills up. Whenever a conversation exceeds **80% of the effective context budget** (capped at 400K tokens by default so turns stay responsive and affordable), Hya automatically frees space in three steps, starting with the lightest touch:
 
 1. **Shelve old tool outputs:** Large file reads and test logs from earlier turns move into local `artifact://` storage and leave behind a short reference line. Your chat screen still shows the full output, and if Hya ever needs the exact lines again, it can read that `artifact://` link on demand. Often this alone brings context usage right back down.

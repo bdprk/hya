@@ -140,6 +140,53 @@ fn provider_anchor_ignores_usage_before_the_latest_compaction() {
 }
 
 #[test]
+fn encrypted_reasoning_counts_the_measured_total_once_and_keeps_metadata() {
+    use TokenAccountingMode::{Auto, Estimate};
+    let estimate = |mode, usage, size, summary| {
+        let item = || Part::Reasoning {
+            id: PartId::new(),
+            text: String::new(),
+            provider_data: Some(json!({
+                "type": "reasoning",
+                "encrypted_content": "Ab42".repeat(size),
+                "summary": summary,
+            })),
+        };
+        let msg = Message::Assistant {
+            id: MessageId::new(),
+            agent: "a".into(),
+            model: "m".into(),
+            parts: vec![item(), item()],
+            tokens: usage,
+            last_round: None,
+            last_step_start: Some(1),
+            finish: None,
+        };
+        TokenAccounting::new(mode)
+            .estimate_with_reasoning_policy(&[msg], ReasoningReplayPolicy::ProviderData)
+    };
+    let usage = |reasoning, reasoning_unknown| {
+        Some(TokenUsage {
+            output: 700,
+            reasoning,
+            reasoning_unknown,
+            ..TokenUsage::default()
+        })
+    };
+    let known = usage(500, false);
+    let measured = estimate(Auto, known, 1_000, "");
+    assert_eq!(measured, estimate(Auto, known, 2_000, ""));
+    assert_eq!(measured + 100, estimate(Auto, usage(600, false), 1_000, ""));
+    assert!(estimate(Auto, known, 1_000, "visible summary") > measured);
+
+    let raw = estimate(Estimate, known, 1_000, "");
+    assert!(raw > measured);
+    for missing in [None, usage(0, false), usage(500, true)] {
+        assert_eq!(raw, estimate(Auto, missing, 1_000, ""));
+    }
+}
+
+#[test]
 fn context_tokens_images_and_usage_estimation() {
     let acc = TokenAccounting::default();
     let img_output = json!({"output": "read ok", "attachments": [{"mime": "image/png", "url": "data:image/png;base64,AAAA"}]});

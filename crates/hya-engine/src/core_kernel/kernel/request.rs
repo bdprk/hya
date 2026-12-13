@@ -97,18 +97,20 @@ pub fn projection_to_messages(
                     .filter(|_| vis_a == Some(r.id))
                     .map(|s| s.saturating_sub(r.folded_parts));
                 let current_usage = usage_in_current_context(r, marker);
+                let usage = r.usage.as_ref().filter(|_| current_usage);
                 Message::Assistant {
                     id: r.id,
                     agent: agent.clone(),
                     model: r.served_model().unwrap_or(model).clone(),
                     parts: map_parts(sp),
                     finish: r.finish,
-                    tokens: r.tokens.filter(|_| current_usage),
-                    last_round: r
-                        .usage
-                        .as_ref()
-                        .filter(|_| current_usage)
-                        .map(|u| u.last_round),
+                    // A turn can span many requests before MessageFinished. A partial
+                    // fold keeps the last round but invalidates the whole-turn total.
+                    tokens: r
+                        .tokens
+                        .or_else(|| usage.map(|u| u.tokens))
+                        .filter(|_| current_usage && r.folded_parts == 0),
+                    last_round: usage.map(|u| u.last_round),
                     last_step_start,
                 }
             }
