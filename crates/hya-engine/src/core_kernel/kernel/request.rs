@@ -49,10 +49,12 @@ pub fn request_with_messages(
     }
 }
 pub fn request_sha256(req: &CompletionRequest) -> Result<String, CoreError> {
-    let mut v = serde_json::to_value((&req.system, &req.tools, &req.messages))
-        .map_err(|e| CoreError::Invalid(format!("request content: {e}")))?;
+    let invalid = |e| CoreError::Invalid(format!("request content: {e}"));
+    let mut v = serde_json::to_value((&req.system, &req.tools, &req.messages)).map_err(invalid)?;
     v.sort_all_objects();
-    Ok(format!("{:x}", Sha256::digest(v.to_string())))
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, &v).map_err(invalid)?;
+    Ok(format!("{:x}", digest.finalize()))
 }
 pub fn projection_to_messages(
     agent: &AgentName,
@@ -492,15 +494,20 @@ mod tests {
             }],
             &ModelRef::new("p/m1"),
             vec![Message::User {
-                id: MessageId::new(),
+                id: MessageId::from_uuid(uuid::Uuid::nil()),
                 parts: vec![Part::Text {
-                    id: PartId::new(),
+                    id: PartId::from_uuid(uuid::Uuid::nil()),
                     text: "hi \"\\\n\u{0001} 🦀".into(),
                 }],
             }],
             Some(ReasoningEffort::High),
         );
         let d1 = request_sha256(&req).unwrap();
+        // Preserve the digest recorded in step views before streaming the JSON.
+        assert_eq!(
+            d1,
+            "365b0f20842770c78a18deb7bab78cd09f88df8c0e7c0d75cbdc516baa2926d4"
+        );
         req.model = ModelRef::new("p/m2");
         req.temperature = Some(0.5);
         assert_eq!(d1, request_sha256(&req).unwrap());
