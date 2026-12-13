@@ -806,18 +806,7 @@ async fn completion_check_belongs_to_headless_driver() {
     let requests = fx.provider.requests();
     assert_eq!(requests.len(), 2);
     assert!(!requests[1].messages.iter().any(is_check));
-    let text = kernel::COMPLETION_CHECK;
-    assert!(text.starts_with(CHECK));
-    assert_eq!(
-        text.lines().nth(2),
-        Some(concat!(
-            "2. Check final files on disk and real command output against each requirement. ",
-            "Reuse prior checks only if nothing changed since; otherwise inspect or test directly ",
-            "against expectations from the request or task materials, independent of your code. ",
-            "Compare required exact text or format character for character; for variable inputs, ",
-            "test beyond sample values."
-        ))
-    );
+    assert!(kernel::COMPLETION_CHECK.starts_with(CHECK));
     fx.turn("explicit follow-up", &CancellationToken::new())
         .await
         .unwrap();
@@ -920,6 +909,7 @@ async fn logged_completion_check_survives_wording_change() {
 2. For each item, look at the result as it is now (the file on disk, the output of the real command) and compare it with the request's wording, character for character where the wording is exact. A check that only shows what you expected to see (a pattern you wrote, a substring, a summary) does not count.\n\
 3. If something differs, fix it and check again. If everything already matches, change nothing.\n\
 Then give your final answer.";
+    assert!(kernel::is_completion_check(old_check));
     fx.store
         .append_events(
             fx.session,
