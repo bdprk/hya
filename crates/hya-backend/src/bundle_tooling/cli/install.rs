@@ -83,8 +83,8 @@ pub(super) struct RegOpts<'a> {
     pub(super) yes: bool,
     // None for upgrades, Some(flag) for installs.
     pub(super) profile_setup: Option<bool>,
-    pub(super) db: &'a str,
-    pub(super) fb: &'a FindBackend,
+    // The API handler refreshes the server directly after the registry commit.
+    pub(super) cli_activation: Option<(&'a str, &'a FindBackend)>,
 }
 
 fn print_json(v: &impl serde::Serialize) -> anyhow::Result<()> {
@@ -885,10 +885,9 @@ async fn user_records() -> anyhow::Result<BTreeMap<String, InstalledBundleSummar
     Ok(summaries)
 }
 pub(super) async fn reg_manage(cmd: RegistryCommand) -> anyhow::Result<()> {
-    let cfg = RegistryConfig::load()?;
     match cmd {
         RegistryCommand::List { json } => {
-            let e = cfg.entries();
+            let e = RegistryConfig::load()?.entries();
             if json {
                 print_json(&e)?;
             } else {
@@ -897,10 +896,12 @@ pub(super) async fn reg_manage(cmd: RegistryCommand) -> anyhow::Result<()> {
                 }
             }
         }
-        RegistryCommand::Add { name, url } => cfg.upsert(RegistryEntry { name, url })?,
-        RegistryCommand::Remove { name } => cfg.remove(&name)?,
+        RegistryCommand::Add { name, url } => RegistryConfig::upsert(RegistryEntry { name, url })?,
+        RegistryCommand::Remove { name } => {
+            RegistryConfig::remove(&name)?.with_context(|| format!("unknown registry {name:?}"))?;
+        }
         RegistryCommand::Refresh { name } => {
-            for c in cfg.clients(name.as_deref())? {
+            for c in RegistryConfig::load()?.clients(name.as_deref())? {
                 println!("{}: {} bundles", c.name(), c.index().await?.bundles.len());
             }
         }
@@ -1237,7 +1238,10 @@ async fn install_project_ready_list(
         );
         activation.push(item.meta.activation());
     }
-    prove_activation_many(o.db, WriteScope::Project, &activation, None, o.fb).await
+    if let Some((db, fb)) = o.cli_activation {
+        prove_activation_many(db, WriteScope::Project, &activation, None, fb).await?;
+    }
+    Ok(())
 }
 
 async fn install_user_ready_list(
@@ -1576,11 +1580,16 @@ async fn install_acquired(
     match o.scope {
         WriteScope::User => {
             let reg = install_user_ready_list(ready_user, reg, &required_unchanged, o).await?;
+            // The API commits bundles only. CLI profile changes must not turn
+            // a committed batch into a failed request without a refresh.
+            let Some((db, fb)) = o.cli_activation else {
+                return Ok(());
+            };
             for (id, profile) in unchanged_profiles {
                 setup_profile(&id, Some(profile), o)?;
             }
             let activated =
-                prove_activation_many(o.db, o.scope, &activation_items, reg.as_ref(), o.fb).await;
+                prove_activation_many(db, o.scope, &activation_items, reg.as_ref(), fb).await;
             if let Some(reg) = &reg {
                 for item in activation_items {
                     if let Some(old) = installed.get(&item.id).and_then(|old| old.bundle.profile())
@@ -1603,6 +1612,77 @@ pub(super) struct TargetOpts {
     pub(super) from_source: bool,
     pub(super) auto_toolchain: bool,
     pub(super) no_deps: bool,
+    /// Every target is a registry id, never a local archive, even when a
+    /// file of that name exists in the working directory.
+    pub(super) registry_only: bool,
+}
+
+/// Installs one bundle from the bundle registries into the user registry
+/// for a server request: `hya bundle install [--registry NAME] SPEC -y`
+/// without the activation check, which the calling server makes by
+/// refreshing itself and the other profiles afterwards.
+///
+/// * `spec` - `publisher/name`, optionally `@version`.
+/// * `registry` - registry name to install from; `None` tries every one.
+/// * `policy` - how namespace conflicts with installed bundles are handled.
+///
+/// Returns the installed bundle's id.
+pub(crate) async fn install_from_registry(
+    spec: &str,
+    registry: Option<&str>,
+    policy: NamespaceInstallPolicy,
+) -> anyhow::Result<String> {
+    let mut ids = install_many_from_registry(&[spec], registry, policy).await?;
+    ids.pop()
+        .with_context(|| format!("installing {spec} returned no bundle id"))
+}
+
+/// Installs several bundles from the bundle registries into the user
+/// registry for a server request, as `hya bundle install [--registry NAME]
+/// SPEC... -y` does: the targets and their prerequisites are resolved
+/// together and written in one registry transaction, so either all of them
+/// install or none does. The activation check is left to the calling
+/// server, which refreshes itself and the other profiles once afterwards.
+///
+/// * `specs` - `publisher/name`, each optionally `@version`.
+/// * `registry` - registry name to install from; `None` tries every one.
+/// * `policy` - how namespace conflicts with installed bundles are handled.
+///
+/// Returns the installed bundles' ids in `specs` order.
+pub(crate) async fn install_many_from_registry(
+    specs: &[&str],
+    registry: Option<&str>,
+    policy: NamespaceInstallPolicy,
+) -> anyhow::Result<Vec<String>> {
+    let ids = specs
+        .iter()
+        .map(|spec| spec.parse::<BundleSpec>().map(|p| p.id))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    install_targets(
+        specs.iter().map(PathBuf::from).collect(),
+        TargetOpts {
+            claude: None,
+            profile: None,
+            registry: registry.map(str::to_owned),
+            sigstore: None,
+            from_source: false,
+            auto_toolchain: false,
+            no_deps: false,
+            registry_only: true,
+        },
+        &RegOpts {
+            policy,
+            scope: WriteScope::User,
+            require_official: false,
+            // The request is the confirmation; a client shows the bundles,
+            // their registries and trust tiers before it sends one.
+            yes: true,
+            profile_setup: None,
+            cli_activation: None,
+        },
+    )
+    .await?;
+    Ok(ids)
 }
 
 pub(super) async fn install_targets(
@@ -1616,8 +1696,9 @@ pub(super) async fn install_targets(
     );
     let is_git = |path: &Path| path.to_str().is_some_and(|s| s.starts_with("git:"));
     let is_archive = |path: &Path| {
-        path.extension().is_some_and(|ext| ext == "hyabundle")
-            || (t.registry.is_none() && !o.require_official && path.is_file())
+        !t.registry_only
+            && (path.extension().is_some_and(|ext| ext == "hyabundle")
+                || (t.registry.is_none() && !o.require_official && path.is_file()))
     };
     ensure!(
         t.sigstore.is_none()

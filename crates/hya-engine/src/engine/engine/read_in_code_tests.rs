@@ -24,7 +24,7 @@ async fn undo_preserves_editor_saves_after_preflight() {
     let engine = engine().await;
     let session = SessionId::new();
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("file.txt");
+    let file = dir.path().canonicalize().unwrap().join("file.txt");
     std::fs::write(&file, "original").unwrap();
     let mut budget = BatchBlobBudget::load(engine.store(), session)
         .await
@@ -51,7 +51,10 @@ async fn undo_preserves_editor_saves_after_preflight() {
         let outcome = engine
             .restore_file(
                 session,
-                file.to_str().unwrap().into(),
+                super::RestorePath {
+                    name: file.to_str().unwrap().into(),
+                    pinned: true,
+                },
                 restored,
                 saved,
                 false,
@@ -98,7 +101,7 @@ async fn failed_undo_write_leaves_destination_and_directory_unchanged() {
     let engine = engine().await;
     let session = SessionId::new();
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("file.txt");
+    let file = dir.path().canonicalize().unwrap().join("file.txt");
     let bytes = vec![b'x'; 4096];
     let hash = format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&bytes));
     engine
@@ -117,7 +120,10 @@ async fn failed_undo_write_leaves_destination_and_directory_unchanged() {
     let outcome = engine
         .restore_file(
             session,
-            file.to_str().unwrap().into(),
+            super::RestorePath {
+                name: file.to_str().unwrap().into(),
+                pinned: true,
+            },
             hya_native_v3_wire::domain::FileState::Stored {
                 hash,
                 size: bytes.len() as u64,
@@ -130,4 +136,51 @@ async fn failed_undo_write_leaves_destination_and_directory_unchanged() {
     assert!(!outcome.can_redo());
     assert_eq!(std::fs::read(&file).unwrap(), b"tool");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn undo_keeps_a_replacement_directory_unchanged_during_snapshot_load() {
+    use crate::core_kernel::kernel::file_snapshot::BatchBlobBudget;
+    use hya_native_v3_wire::domain::SessionId;
+
+    let engine = engine().await;
+    let session = SessionId::new();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (a, b, moved) = (root.join("a"), root.join("b"), root.join("moved"));
+    let file = a.join("file");
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    std::fs::write(&file, "original").unwrap();
+    let store = engine.store();
+    let mut budget = BatchBlobBudget::default();
+    let before = budget.snapshot_path(store, session, &file).await.unwrap();
+    std::fs::write(&file, "edited").unwrap();
+    std::fs::write(b.join("file"), "edited").unwrap();
+    let saved = budget.snapshot_path(store, session, &file).await.unwrap();
+
+    // Hold the in-memory connection while the restore reads the original blob.
+    let transaction = store.begin_transaction().await.unwrap();
+    let mut restore = Box::pin(engine.restore_file(
+        session,
+        super::RestorePath {
+            name: file.to_str().unwrap().into(),
+            pinned: true,
+        },
+        before,
+        saved,
+        false,
+    ));
+    assert!(futures::poll!(&mut restore).is_pending());
+    std::fs::rename(&a, &moved).unwrap();
+    std::os::unix::fs::symlink(&b, &a).unwrap();
+    drop(transaction);
+    let result = restore.await;
+    assert_eq!(
+        std::fs::read(b.join("file")).unwrap(),
+        b"edited",
+        "{result:?}"
+    );
+    assert!(result.error.is_some());
+    assert_eq!(std::fs::read_dir(&b).unwrap().count(), 1);
 }

@@ -5362,8 +5362,9 @@ mod tests {
 
             let a_dir = a.archive_cache_dir().unwrap();
             let b_dir = b.archive_cache_dir().unwrap();
-            assert_eq!(a_dir, dir.path().join("a.sqlite3.archives"));
-            assert_eq!(b_dir, dir.path().join("b.sqlite3.archives"));
+            let root = dir.path().canonicalize()?;
+            assert_eq!(a_dir, root.join("a.sqlite3.archives"));
+            assert_eq!(b_dir, root.join("b.sqlite3.archives"));
             let unmanaged = [
                 a_dir.join("backup.hyabundle"),
                 a_dir.join(format!("{}.hyabundle", "A".repeat(64))),

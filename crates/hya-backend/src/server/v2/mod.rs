@@ -5,6 +5,8 @@ pub(crate) mod convert;
 pub(crate) mod core;
 pub(crate) mod extra;
 mod grpc;
+mod logins;
+mod settings;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -136,6 +138,12 @@ pub(crate) fn router() -> Router<ServerState> {
             .delete(h)
     }
     use {catalog as cat, convert as ev, extra as ex};
+    // Axum selects a static path before dispatching the method. Both names
+    // remain valid provider IDs for PUT and DELETE.
+    let auth_methods = |id: &'static str| {
+        put(move |st, body| cat::set_provider_auth(st, axum::extract::Path(id.to_owned()), body))
+            .delete(move |st| cat::remove_provider_auth(st, axum::extract::Path(id.to_owned())))
+    };
     routes! {
         "/v2/health" => get(core::health);
         "/v2/location" => get(core::location);
@@ -144,6 +152,7 @@ pub(crate) fn router() -> Router<ServerState> {
         "/v2/system/update:apply" => post(core::apply_update);
         "/v2/system/update:rollback" => post(core::rollback_update);
         "/v2/config" => get(core::get_config).patch(core::update_config);
+        "/v2/settings" => get(settings::get_settings).patch(settings::update_settings);
         "/v2/bootstrap" => get(core::bootstrap);
         "/v2/tui-hydrate" => post(core::hydrate_tui);
         "/v2/logs" => post(core::ingest_log);
@@ -176,8 +185,11 @@ pub(crate) fn router() -> Router<ServerState> {
         "/v2/models" => get(cat::list_models);
         "/v2/bundles" => get(cat::list_bundles);
         "/v2/bundles:{verb}" => post(cat::bundle_verb);
+        "/v2/bundle-registries" => get(cat::list_bundle_registries);
+        "/v2/bundle-registries/{name}" => put(cat::add_bundle_registry).delete(cat::remove_bundle_registry);
+        "/v2/registry-bundles" => get(cat::search_registry_bundles);
         "/v2/providers" => get(cat::list_providers);
-        "/v2/providers/{provider_id}" => get(cat::get_provider).put(cat::upsert_provider);
+        "/v2/providers/{provider_id}" => get(cat::get_provider).put(cat::upsert_provider).delete(cat::remove_provider);
         "/v2/providers/{provider_id}/refresh" => post(cat::refresh_provider);
         "/v2/providers/{provider_id}/models" => put(cat::set_provider_model).delete(cat::remove_provider_model);
         "/v2/providers/{provider_id}/test" => post(cat::test_provider_model);
@@ -190,6 +202,11 @@ pub(crate) fn router() -> Router<ServerState> {
         "/v2/permissions/rules" => get(cat::list_saved_rules);
         "/v2/permissions/rules/{rule}" => delete(cat::delete_saved_rule);
         "/v2/auth" => get(cat::list_provider_auth);
+        "/v2/auth/provider-types" => get(logins::list_provider_types).merge(auth_methods("provider-types"));
+        "/v2/auth/logins" => post(logins::start_provider_login).merge(auth_methods("logins"));
+        "/v2/auth/logins/{login_id}" => get(logins::get_provider_login);
+        "/v2/auth/logins/{login_id}/answer" => post(logins::answer_provider_login);
+        "/v2/auth/logins/{login_id}/cancel" => post(logins::cancel_provider_login);
         "/v2/auth/{provider_id}" => put(cat::set_provider_auth).delete(cat::remove_provider_auth);
         "/v2/agent-models" => get(cat::list_agent_models);
         "/v2/agent-models/{agent_id}" => put(cat::set_agent_model);
@@ -515,8 +532,9 @@ pub(crate) fn query_request_pairs<'a, T: DeserializeOwned>(
             continue;
         }
         let val = match v.as_str() {
-            "true" => Value::Bool(true),
-            "false" => Value::Bool(false),
+            "true" | "false" if !matches!(k.as_str(), "query" | "registry") => {
+                Value::Bool(v == "true")
+            }
             _ => Value::String(v.clone()),
         };
         if let Some(f @ ("cursor" | "limit")) = k.strip_prefix("page.") {

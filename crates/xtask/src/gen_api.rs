@@ -246,14 +246,16 @@ fn parse_contract(protos: &[PathBuf]) -> Result<Contract> {
                     output: output.into(),
                     streaming,
                 });
-            } else if let Some(name) = block_name(line, "message ") {
+            } else if let Some(name) = block_name(line.trim_end_matches('}'), "message ") {
                 c.messages.push(Named {
                     name,
                     doc: std::mem::take(&mut doc),
                     items: Vec::new(),
                 });
-                stack.push((depth, Scope::Msg(c.messages.len() - 1)));
-                depth += 1;
+                if !line.ends_with('}') {
+                    stack.push((depth, Scope::Msg(c.messages.len() - 1)));
+                    depth += 1;
+                }
             } else if let Some(name) = block_name(line, "enum ") {
                 c.enums.push(Named {
                     name,
@@ -292,7 +294,7 @@ fn parse_contract(protos: &[PathBuf]) -> Result<Contract> {
                             .into_iter()
                             .find_map(|p| lt.strip_prefix(p).map(|r| (p.trim(), r.trim())))
                             .unwrap_or(("", lt));
-                        if let Some((kind, name)) = body.split_once(' ')
+                        if let Some((kind, name)) = body.rsplit_once(' ')
                             && let name = name.trim()
                             && name.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
                         {
@@ -444,7 +446,12 @@ fn write_openapi_and_tui_ops(openapi: &Path, tui_ops: &Path, c: &Contract) -> Re
         let props: Map<_, _> = m
             .items
             .iter()
-            .map(|f| (f.name.clone(), json_schema_type(f)))
+            .map(|f| {
+                (
+                    heck::AsLowerCamelCase(&f.name).to_string(),
+                    json_schema_type(f),
+                )
+            })
             .collect();
         schemas.insert(
             m.name.clone(),
@@ -488,6 +495,7 @@ fn json_schema_type(f: &Fld) -> Value {
         "float" | "double" => json!({"type": "number"}),
         "google.protobuf.Timestamp" => json!({"type": "string", "format": "date-time"}),
         "google.protobuf.Struct" => json!({"type": "object"}),
+        "google.protobuf.Value" => json!({}),
         other => other
             .strip_prefix("map<")
             .and_then(|s| s.strip_suffix('>'))
@@ -551,6 +559,27 @@ fn write_grpc_routes(path: &Path, c: &Contract) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn openapi_uses_json_field_names_and_keeps_map_fields() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let proto = dir.path().join("field.proto");
+        fs::write(
+            &proto,
+            "syntax = \"proto3\";\npackage hya.v2;\nmessage Marker {}\nmessage Fields {\n  map<string, string> form_values = 1;\n  Marker marker = 2;\n}\n",
+        )?;
+        let out = dir.path().join("openapi.json");
+        write_openapi_and_tui_ops(
+            &out,
+            &dir.path().join("ops.json"),
+            &parse_contract(&[proto])?,
+        )?;
+        let doc: Value = serde_json::from_slice(&fs::read(out)?)?;
+        assert_eq!(doc["components"]["schemas"]["Marker"]["type"], "object");
+        let field = &doc["components"]["schemas"]["Fields"]["properties"]["formValues"];
+        assert_eq!(field["additionalProperties"]["type"], "string");
+        Ok(())
+    }
 
     #[test]
     fn any_mapping_binds_every_method_and_collides_with_explicit_ones() -> Result<()> {

@@ -459,3 +459,52 @@ api_key = "sk-test"
 
     Ok(())
 }
+
+#[test]
+fn models_proxy_accepts_http_and_https_only_and_never_echoes_credentials() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("models.toml");
+    let write = |proxy: &str| {
+        std::fs::write(
+            &file,
+            format!(
+                "schema_version = 1\n[providers.corp]\nkind = \"openai\"\nbase_url = \"https://llm.example/v1\"\nproxy = \"{proxy}\"\n"
+            ),
+        )
+    };
+    for ok in [
+        "http://127.0.0.1:7890",
+        "https://proxy.example:8443",
+        "http://user:pass@proxy.example:8080",
+    ] {
+        write(ok)?;
+        hya_backend::app::config::validate_models_file(&file)?;
+    }
+    for bad in [
+        "socks5://127.0.0.1:1080",
+        "127.0.0.1:7890",
+        "ftp://proxy.example",
+        "http://",
+    ] {
+        write(bad)?;
+        let err = format!(
+            "{:#}",
+            hya_backend::app::config::validate_models_file(&file)
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("{bad} must be rejected"))?
+        );
+        assert!(
+            err.contains("provider corp") && err.contains("proxy"),
+            "{err}"
+        );
+    }
+    write("socks5://user:hunter2@proxy.example:1080")?;
+    let err = format!(
+        "{:#}",
+        hya_backend::app::config::validate_models_file(&file)
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("socks must be rejected"))?
+    );
+    assert!(!err.contains("hunter2"), "{err}");
+    Ok(())
+}

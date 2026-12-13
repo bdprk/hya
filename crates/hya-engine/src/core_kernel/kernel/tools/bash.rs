@@ -144,13 +144,6 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
         };
         return start_background(ctx, command, &cwd, &wd, opts, dl).await;
     }
-    let tmp = private_tempdir("hya-bash-")?;
-    let path = tmp.path().join("output");
-    let file = OpenOptions::new()
-        .append(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
     let mut proc = Command::new(SHELL.as_path());
     proc.arg("-c")
         .arg(&command)
@@ -167,30 +160,30 @@ pub(super) async fn exec(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError
             capped,
             leftover,
         },
-    ) = BudgetGroup::run(
+        output,
+    ) = BudgetGroup::run_foreground(
         proc,
         dl,
         &cancel,
         tokio::time::sleep(limit),
-        (file, max_capture),
+        (Output::Inline(Vec::new()), max_capture),
     )
     .await?;
-    let (mut output, spilled) = tokio::task::spawn_blocking(move || {
-        let sp = if len > MAX_OUT {
-            Some(spill_output(&path, &wd, len).unwrap_or_else(|_| {
+    let (mut output, spilled) = match output {
+        Output::Inline(bytes) => (String::from_utf8_lossy(&bytes).into_owned(), None),
+        Output::Spill(tmp, file) => tokio::task::spawn_blocking(move || {
+            drop(file);
+            let path = tmp.path().join("output");
+            let sp = spill_output(&path, &wd, len).unwrap_or_else(|_| {
                 let _ = tmp.keep();
-                path.clone()
-            }))
-        } else {
-            None
-        };
-        Ok::<_, io::Error>((
-            read_output(sp.as_deref().unwrap_or(&path), len, capped)?,
-            sp,
-        ))
-    })
-    .await
-    .map_err(io::Error::other)??;
+                path
+            });
+            Ok::<_, io::Error>((read_output(&sp, len, capped)?, Some(sp)))
+        })
+        .await
+        .map_err(io::Error::other)??,
+        _ => unreachable!("foreground Bash owns its captured output"),
+    };
     guard.disarm();
     let fmt_out = |mut o: String, st: &str| {
         if !o.is_empty() && !o.ends_with('\n') {
@@ -402,12 +395,66 @@ fn open_background_log(wd: &Path, name: &str) -> io::Result<(PathBuf, File)> {
     }))
 }
 
+/// Stage output on disk only once a foreground command needs an outputPath.
+#[derive(Default)]
+pub(super) enum Output {
+    Inline(Vec<u8>),
+    Spill(tempfile::TempDir, File),
+    File(File),
+    #[default]
+    Discard,
+}
+
+impl Output {
+    pub(super) fn record(&mut self, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write as _;
+        match self {
+            Self::Discard => Ok(()),
+            Self::File(file) | Self::Spill(_, file) => file.write_all(bytes),
+            Self::Inline(buf) if buf.len() + bytes.len() <= MAX_OUT as usize => {
+                buf.extend_from_slice(bytes);
+                Ok(())
+            }
+            Self::Inline(buf) => {
+                let tmp = private_tempdir("hya-bash-")?;
+                let mut file = OpenOptions::new()
+                    .append(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(tmp.path().join("output"))?;
+                file.write_all(buf)?;
+                file.write_all(bytes)?;
+                *self = Self::Spill(tmp, file);
+                Ok(())
+            }
+        }
+    }
+}
+
 /// A temporary directory only its owner can enter, whatever the umask.
 fn private_tempdir(prefix: &str) -> io::Result<tempfile::TempDir> {
     tempfile::Builder::new()
         .prefix(prefix)
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
+}
+
+#[test]
+fn spills_only_past_the_inline_boundary_and_keeps_the_prefix() -> io::Result<()> {
+    let mut output = Output::Inline(Vec::new());
+    let mut expected = vec![0xff; MAX_OUT as usize];
+    output.record(&expected[..1])?;
+    output.record(&expected[1..])?;
+    assert!(matches!(&output, Output::Inline(bytes) if bytes == &expected));
+    output.record(b"\0")?;
+    output.record(b"end")?;
+    expected.extend_from_slice(b"\0end");
+    let Output::Spill(dir, file) = output else {
+        return Err(io::Error::other("expected a spill file"));
+    };
+    drop(file);
+    assert_eq!(std::fs::read(dir.path().join("output"))?, expected);
+    Ok(())
 }
 
 fn quoted(p: &Path) -> String {
@@ -417,10 +464,7 @@ fn quoted(p: &Path) -> String {
 /// `capped`: the command wrote more than the `len` bytes kept.
 fn read_output(path: &Path, len: u64, capped: bool) -> io::Result<String> {
     let (mut f, mut buf) = (File::open(path)?, Vec::new());
-    if len <= MAX_OUT {
-        f.take(len).read_to_end(&mut buf)?;
-        return Ok(String::from_utf8_lossy(&buf).into_owned());
-    }
+    debug_assert!(len > MAX_OUT);
     (&mut f).take(HEAD_OUT).read_to_end(&mut buf)?;
     let head = String::from_utf8_lossy(&buf).into_owned();
     buf.clear();

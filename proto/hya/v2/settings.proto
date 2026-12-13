@@ -1,0 +1,101 @@
+// hya API v2 — the user's own configuration files, for settings UIs.
+//
+// Settings reads and edits the user files `config.toml` and
+// `permissions.toml` (the ones `hya config paths` names) in place. Edits keep
+// the files' comments and layout, are validated with the same rules hya
+// applies at startup, and are written atomically under the file's lock.
+syntax = "proto3";
+
+package hya.v2;
+
+import "google/protobuf/struct.proto";
+
+// User configuration files: read them, and edit them key by key.
+service Settings {
+  // The user's `config.toml` and `permissions.toml`, with the keys a higher
+  // layer (profile, environment, command line) overrides.
+  //
+  // hya.http: GET /v2/settings
+  rpc GetSettings(GetSettingsRequest) returns (SettingsState);
+
+  // Set or remove keys in one user file and return the new state. All edits
+  // apply together or not at all: an edit that leaves the file invalid
+  // fails the call and changes nothing.
+  //
+  // hya.http: PATCH /v2/settings
+  rpc UpdateSettings(UpdateSettingsRequest) returns (SettingsState);
+}
+
+// One of the user configuration files.
+enum SettingsFile {
+  // Unset sentinel; rejected by `UpdateSettings`.
+  SETTINGS_FILE_UNSPECIFIED = 0;
+  // `config.toml`: core backend configuration.
+  SETTINGS_FILE_CONFIG = 1;
+  // `permissions.toml`: permission rules, presets and Project trust.
+  SETTINGS_FILE_PERMISSIONS = 2;
+}
+
+message GetSettingsRequest {}
+
+// One user configuration file as stored.
+message SettingsFileState {
+  // Which file this is.
+  SettingsFile file = 1;
+  // Absolute path of the file on the backend machine.
+  string path = 2;
+  // Whether the file exists. A missing file reads as its defaults.
+  bool exists = 3;
+  // The file's own keys as a JSON object (no defaults, no other layers).
+  // Secret values (API keys, tokens, passwords, environment and header
+  // values) read as `"<redacted>"`; `{env:VAR}` references are shown.
+  google.protobuf.Struct values = 4;
+  // Why the file cannot be read or is invalid; `values` is then empty.
+  string error = 5;
+}
+
+// A `config.toml` key whose effective value comes from a layer above the
+// user's base file, so editing the base file does not change it.
+message SettingsOverride {
+  // Key path, e.g. `["context", "compact_max_context"]`.
+  repeated string path = 1;
+  // The layer that sets it: `profile:<name>`, `env:<VAR>` or `cli:<flag>`.
+  string source = 2;
+  // The effective value from that layer (secrets redacted as in `values`).
+  google.protobuf.Value value = 3;
+}
+
+// The user configuration files and how they apply to this process.
+message SettingsState {
+  // `config.toml`.
+  SettingsFileState config = 1;
+  // `permissions.toml`.
+  SettingsFileState permissions = 2;
+  // `config.toml` keys a profile, environment variable or command-line flag
+  // overrides for this process.
+  repeated SettingsOverride overrides = 3;
+  // The active configuration profile.
+  string profile = 4;
+  // A config edit since startup may require a restart for full effect.
+  // The daemon can reload default_agent, reasoning, context.compact_max_context
+  // and bundles.session_idle_secs directly. Permissions edits apply live.
+  bool restart_required = 5;
+}
+
+// One key to set or remove.
+message SettingsEdit {
+  // Key path from the file's root, e.g. `["context", "token_accounting"]`
+  // or `["mcp", "docs"]`. Must not be empty or name `schema_version`.
+  repeated string path = 1;
+  // New value. A JSON object becomes a TOML table; numbers without a
+  // fraction become integers. Absent or `null` removes the key. A value
+  // must not contain `"<redacted>"`.
+  google.protobuf.Value value = 2;
+}
+
+message UpdateSettingsRequest {
+  // The file to edit.
+  SettingsFile file = 1;
+  // Edits, applied in order.
+  repeated SettingsEdit edits = 2;
+}

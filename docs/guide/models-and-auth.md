@@ -63,6 +63,8 @@ hya auth list
 
 Add `--browser` to open the login URL automatically. For headless sign-in, use `--no-browser` with a provider that supports manual login, such as `claude-plan`. Paste the complete `code#state` value or the full callback URL with both `code` and `state` from the current login. Hya requires the returned state to match the login it started. If you keep multiple accounts on one provider, switch between them with `hya auth use chatgpt 2` (or by label, such as `hya auth use chatgpt work`), or sign out with `hya auth logout chatgpt 2` (pass `--forget` to remove the saved account slot completely).
 
+Graphical clients run the same sign-in flows inside `hya server` through its sign-in API (see [Provider Setup & Sign-in](../developers/protocol-and-sdk.md#provider-setup--sign-in-catalog-auth)): the server waits for the browser callback or asks the client for the pasted code, and the client opens the page.
+
 An OAuth login creates a missing `[providers.<id>]` entry in `models.toml`. Hya leaves an existing entry intact and prints a warning if its `kind` differs from the login's protocol. An explicit `--base-url` takes precedence over the account's saved endpoint override. If neither applies and the provider uses a different endpoint from the OAuth flow, Hya saves the flow's endpoint on the account. Otherwise, the account inherits the provider's endpoint.
 
 ## Multiple accounts per provider
@@ -127,6 +129,19 @@ reasoning = { default = "medium", variants = ["low", "medium", "high"] }
 ```
 
 After editing `models.toml`, open **`/model`** in Hya (or run `hya model list --refresh` in your terminal) to reload your catalog without restarting the background server. Saved credentials in `auth.json` always take priority over `api_key` in `models.toml`.
+
+## Per-provider HTTP proxy
+
+By default Hya's requests follow the `HTTPS_PROXY` / `HTTP_PROXY` environment of the daemon. To send one provider's traffic through its own proxy, set `proxy` in its `models.toml` entry:
+
+```toml
+[providers.anthropic]
+proxy = "http://127.0.0.1:7890"
+```
+
+Every HTTP request Hya makes for that provider then goes through the proxy, ahead of the environment's settings (and ignoring `NO_PROXY`): chat requests, model discovery, sign-in, token refresh and the account probe. Bundles that make their own requests receive the proxy with each call. Only `http://` and `https://` proxies are supported (not SOCKS), and a bad value fails when `models.toml` loads with an error naming the provider. Credentials can go in the URL (`http://user:pass@host:7890`); the API and logs show them as `***`. Providers without `proxy` behave as before.
+
+You can also set it without editing the file: `hya provider add --proxy http://127.0.0.1:7890`, or the "HTTP proxy" field of a client's Add-provider form (`UpsertProvider` and `StartProviderLogin` accept `proxy`; an empty value on `UpsertProvider` removes the key).
 
 ## Switching `/model`, `/effort`, and failover routes
 

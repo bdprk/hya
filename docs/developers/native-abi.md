@@ -203,8 +203,33 @@ All interfaces live under `hya_bundle_sdk::{dispatch, wire}` (generated from `pr
 Native tools participate in [per-session batch scheduling](plugins-and-hooks.md#defining-custom-tools--call-effects) and the host's permission and file-capture flows.
 
 - **Effect classification (`Effects`):** Given up to 128 candidate call argument attachments and the session `workdir`, return one side-effect-free `EffectFootprint` per call (`effect_class` such as `ReadOnly`, `WorkspaceWrite`, `ProcessExec`, or `NetworkExternal`, plus `read_set`, `write_set`, and `exclusive`).
+- **Virtual workspaces:** A tool reporting only URI targets in a nonempty effect footprint supplies its own observations. Hya skips the name-based host filesystem snapshot for that call. When the combined declaration and query include both URIs and local writes, Hya captures local write targets and named files under declared directories once per resolved path. Report the same URI for the same logical file so conflicting reads and writes are ordered.
 - **Authorized batch execution (`SubmitBatch` & `CancelBatch`):** The host checks permissions, orders dependent read, write, and exec calls within a batch, and submits ready calls with a per-call `context_token` and `staging_token`. With `conduit_completions: true` (the default in `Tools<T>`), `SubmitBatch` acknowledges immediately and streams terminal `ToolOutput` records back over a host-owned `LOSSLESS_ORDERED` completion conduit while respecting cooperative cancellation (`ctx.cancellation()`). A terminal the host rejects (for example, output over the conduit's per-session byte cap) fails only its own call with `FAILED_PRECONDITION`. The conduit and the other calls continue.
 - **Scoped reverse effects (`host.ToolHost`, ID `13`):** Using the call's `context_token`, a tool can invoke `ApplyEffects` (dynamic target authorization and file capture before writes, scoped file tokens for post-write normalization, user `permission` / `ask` prompts, URI reads), `ListNested` / `CallNested`, `WorkspaceState`, `RunAgent`, `ReadSkill`, `ReadContext` (parent session & authorized agent roster), and `StoreArtifact`. A nonzero `staging_token` also lets the tool stage an atomic `Event::Extension` alongside the tool result via `SessionStore.StageExtensionEvent`.
+- **Partial writes.** An error in a later effect leaves earlier host writes eligible for undo. Declare all local write targets, including files a tool may write directly. Hya orders native tools that declare local writes against processes with no declared targets (including Bash), since file snapshots alone cannot identify which call changed a file. Processes with declared targets can still run alongside tools with independent targets.
+- **Immediate extension events:** To append an event during a tool call, use `SessionStore.AppendExtensionEvent` with the active call's `context_token`. Supply the same session, your own bundle ID and the original `ToolCallContext.fence` when present. The host checks the actor claim atomically at append, including when a different bundle owns the session lease. This event commits independently of the tool result.
+
+#### Recorded file destinations
+
+A structured write through several names for one file records one `FileChange` and
+updates observations for each name. In a `FilesChanged` event, `FileChange.pinned`
+(field 4, boolean) is true when the host recorded a resolved destination.
+`FileRestore.pinned` (field 6, boolean) carries that decision with the snapshot
+retained across successive undo operations. A merged snapshot stays pinned if
+either side was pinned. Local undo and redo refuse to follow
+a new link at a pinned path. Missing or false
+keeps the recorded name semantics of older sessions.
+
+#### Recorded file destinations
+
+A structured write through several names for one file records one `FileChange` and
+updates observations for each name. In a `FilesChanged` event, `FileChange.pinned`
+(field 4, boolean) is true when the host recorded a resolved destination.
+`FileRestore.pinned` (field 6, boolean) carries that decision with the snapshot
+retained across successive undo operations. A merged snapshot stays pinned if
+either side was pinned. Local undo and redo refuse to follow
+a new link at a pinned path. Missing or false
+keeps the recorded name semantics of older sessions.
 
 ### 2. Projection Reducers (`bundle.Reducer`)
 
@@ -309,6 +334,45 @@ Conversely, bundles can export:
 - **`bundle.Driver` (`103`):** Custom CLI subcommands declared under `cli:` in `bundle.yaml`. Drivers can query `GetRuntimeContext` to use the selected profile and config path.
 - **`bundle.BundleApi` (`104`):** Session and global JSON endpoints mounted automatically under `/v2/sessions/{session}/bundles/{bundle}/{path}` and `/v2/bundles/{bundle}/api/{path}` (up to 512 KiB bodies; can attach single-use `prepared_event_offers` for peer bundles).
 - **`bundle.UriHandler` (`105`):** Custom `Read` and `Write` handlers for bundle-owned URI schemes.
+
+#### Workspace revisions and restore
+
+A native bundle with the `drivers` capability can export a `bundle.Driver` named
+`hya.workspace.v1`. No CLI entry is needed. A session binding may contain one such
+driver. The host uses the bound generation and supplies the session ID, workdir
+and a JSON argument attachment to `Run`.
+
+| Arguments | Required behavior |
+| --- | --- |
+| `{"action":"state"}` | Return a stable, nonempty revision for the session's current workspace. Include enough identity to reject a restore in another workspace. |
+| `{"action":"restore","expected":"R2","target":"R1","operation_id":"ID"}` | Restore the content of R1 only if the workspace still matches R2. Check the precondition atomically with the write. Return the actual resulting revision, which can differ from R1. |
+
+Return the opaque revision as UTF-8 stdout with exit code zero. Surrounding whitespace
+is trimmed. A nonzero exit code with a reason in stderr means the operation was
+refused without writing. The host records `restore_refused` and captures any new
+local edits on a subsequent attempt.
+For `workspace.state`, the host combines the driver revision with the session,
+provider identity and the local file revision when native tracking is available.
+Treat the resulting token as opaque. A driver must honor cancellation of a pending
+request. A cancelled turn can lack an `after` checkpoint, preventing undo across it.
+
+The host records `before` and `after` alongside the assistant message boundaries as
+`hya.workspace.v1` extension events. Their payload contains `owner`, `message` and
+`revision`. Before undoing a turn with local file changes, the host
+persists the redo snapshots in a `restoring` event keyed by `operation_id`.
+Each successful restore records `operation_id`, `owner`, `target` and the resulting
+`revision` in a `restored` event in the same batch as the transcript change.
+Additional undos apply to the newly hidden messages. Redo restores the whole hidden
+range. Incomplete or discontinuous history, an unavailable owner or a refused restore
+blocks the transcript change with `failed_precondition`. A driver manages its own
+storage. Its write and the host event append are separate transactions.
+
+Commit the opaque operation ID and resulting revision atomically with the driver
+write. If the reply or host commit was lost, the host retries with the same ID.
+For identical arguments in the same session and workspace, return the recorded
+result without writing again only while it is still the current revision. Refuse
+a replay after an unrelated change, even if that change recreated the expected
+revision. A new undo or redo after a successful host commit has a new ID.
 
 ### Pending interactions
 

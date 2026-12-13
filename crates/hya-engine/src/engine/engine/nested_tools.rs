@@ -89,11 +89,7 @@ impl NestedCalls {
 }
 
 impl NestedCall<'_> {
-    async fn admit(
-        &self,
-        resolve: ResolveEffects,
-        cancel: &CancellationToken,
-    ) -> Result<ToolCallEffects, ToolError> {
+    fn prepare(&self, resolve: ResolveEffects) {
         let calls = self.calls;
         {
             let mut queue = lock(&calls.queue);
@@ -110,6 +106,12 @@ impl NestedCall<'_> {
             call.prepared = Some(prepared);
         }
         calls.changed.notify_waiters();
+    }
+
+    async fn admit(&self, cancel: &CancellationToken) -> Result<ToolCallEffects, ToolError> {
+        let calls = self.calls;
+        // Approval can outlive a change to any of the queued paths.
+        let mut refresh = true;
         loop {
             let changed = calls.changed.notified();
             tokio::pin!(changed);
@@ -120,26 +122,28 @@ impl NestedCall<'_> {
             {
                 let mut queue = lock(&calls.queue);
                 let generation = queue.path_generation;
-                let mutation_in_progress = queue.active_mutations != 0;
+                let refresh_paths = refresh || queue.active_mutations != 0;
+                refresh = false;
                 let idx = queue
                     .calls
                     .iter()
                     .position(|call| call.id == self.id)
                     .unwrap_or_else(|| unreachable!("queued nested call"));
                 let (earlier, rest) = queue.calls.split_at_mut(idx);
-                let call = &mut rest[0];
+                let (call, later) = rest.split_first_mut().unwrap_or_else(|| unreachable!());
                 let effects = call
                     .prepared
                     .as_mut()
                     .unwrap_or_else(|| unreachable!("prepared nested call"))
-                    .current(generation, mutation_in_progress);
-                // A running mutation may already have retargeted a path. Keep
-                // comparing against both the refreshed and original footprints.
-                if !earlier.iter_mut().any(|entry| {
+                    .current(generation, refresh_paths);
+                // A later call may already be running after we waited for
+                // approval. Compare both original and refreshed destinations.
+                let running = later.iter_mut().filter(|entry| entry.started.is_some());
+                if !earlier.iter_mut().chain(running).any(|entry| {
                     let current = entry
                         .prepared
                         .as_mut()
-                        .map(|prepared| prepared.current(generation, mutation_in_progress));
+                        .map(|prepared| prepared.current(generation, refresh_paths));
                     ToolCallEffects::waits_for_earlier(current, Some(effects))
                         || entry.started.as_ref().is_some_and(|started| {
                             ToolCallEffects::waits_for_earlier(Some(started), Some(effects))
@@ -160,25 +164,32 @@ impl NestedCall<'_> {
     }
 }
 
+impl NestedQueue {
+    fn release(&mut self, id: ToolCallId) -> usize {
+        let idx = self
+            .calls
+            .iter()
+            .position(|call| call.id == id)
+            .unwrap_or_else(|| unreachable!("queued nested call"));
+        if self.calls[idx]
+            .started
+            .take()
+            .as_ref()
+            .is_some_and(may_mutate)
+        {
+            self.active_mutations -= 1;
+            self.path_generation += 1;
+        }
+        idx
+    }
+}
+
 impl Drop for NestedCall<'_> {
     fn drop(&mut self) {
         {
             let mut queue = lock(&self.calls.queue);
-            let idx = queue
-                .calls
-                .iter()
-                .position(|call| call.id == self.id)
-                .unwrap_or_else(|| unreachable!("queued nested call"));
-            if queue
-                .calls
-                .remove(idx)
-                .started
-                .as_ref()
-                .is_some_and(may_mutate)
-            {
-                queue.active_mutations -= 1;
-                queue.path_generation += 1;
-            }
+            let idx = queue.release(self.id);
+            queue.calls.remove(idx);
         }
         self.calls.changed.notify_waiters();
     }
@@ -268,20 +279,15 @@ impl TurnNestedTools {
         };
         let input = Arc::new(input);
         let reported = reported.map(Arc::new);
-        let ef = nested_call
-            .admit(
-                Box::new({
-                    let (tc, resolved, input, reported) = (
-                        self.tc.clone(),
-                        resolved.clone(),
-                        input.clone(),
-                        reported.clone(),
-                    );
-                    move || tc.effects(&resolved, &input, reported.as_deref())
-                }),
-                &self.base.cancel,
-            )
-            .await?;
+        nested_call.prepare(Box::new({
+            let (tc, resolved, input, reported) = (
+                self.tc.clone(),
+                resolved.clone(),
+                input.clone(),
+                reported.clone(),
+            );
+            move || tc.effects(&resolved, &input, reported.as_deref())
+        }));
         let perm = self
             .perm(self.activation_hooks.as_ref())
             .await
@@ -293,6 +299,7 @@ impl TurnNestedTools {
             operation: ToolOperation::from_tool_call(call).with_actor_claim(self.actor_claim),
             ..self.base.clone()
         };
+        let mut ef = nested_call.admit(&self.base.cancel).await?;
         hctx.effect = self.after_hooks.as_ref().map(|_| ef.effect_class);
         let mut after_hooks = self
             .after_hooks
@@ -303,7 +310,9 @@ impl TurnNestedTools {
         let started = std::time::Instant::now();
         let exec = ExecutionContext::default();
         let (result, mut capture) = loop {
-            let (slot, cap) = prepare_capture(&resolved, &input, &ctx, reported.as_deref()).await?;
+            let (slot, cap, queried) =
+                prepare_capture(&self.binding, &resolved, &input, &ctx, reported.as_deref())
+                    .await?;
             self.validate().await.map_err(core_err)?;
             let run_in = (*input).clone();
             if let Some(r) = perm
@@ -321,7 +330,7 @@ impl TurnNestedTools {
                             &resolved,
                             &ctx,
                             run_in,
-                            Some(&ef),
+                            Some(queried.as_ref().unwrap_or(&ef)),
                             &self.shell_jobs,
                             &exec,
                             slot,
@@ -332,10 +341,13 @@ impl TurnNestedTools {
             {
                 break (r, cap);
             }
+            lock(&self.calls.queue).release(call);
+            self.calls.changed.notify_waiters();
             (ctx.permission, gen_id) =
                 authorize_tool_call(&resolved, &input, &perm, self.message, call, false).await?;
+            ef = nested_call.admit(&self.base.cancel).await?;
         };
-        exec.take_secondary(&mut capture).await;
+        exec.finish_capture(&mut capture, Some(&ef)).await;
         if matches!(&result, Err(ToolError::Overloaded(_))) {
             self.overloaded.store(true, Ordering::Relaxed);
         }
@@ -637,6 +649,9 @@ impl NestedTools for TurnNestedTools {
 
     fn workspace_state<'a>(&'a self) -> BoxFuture<'a, Result<Option<String>, ToolError>> {
         Box::pin(async move {
+            let driver = super::workspace::state(&self.binding, self.session, &self.base.cancel)
+                .await
+                .map_err(core_err)?;
             let pending = self.stamps.lock().await.clone();
             let emit = super::stream_round::TurnEmit::new(&self.engine, self.claim(), self.session);
             let rev = self
@@ -645,7 +660,11 @@ impl NestedTools for TurnNestedTools {
                 .reconcile(&self.engine.store, &emit, self.session, pending)
                 .await
                 .map_err(core_err)?;
-            Ok(rev.map(|r| format!("{}:{r}", self.session)))
+            Ok(match (driver, rev) {
+                (Some(driver), Some(local)) => Some(format!("{driver}:{local}")),
+                (Some(driver), None) => Some(driver),
+                (None, local) => local.map(|r| format!("{}:{r}", self.session)),
+            })
         })
     }
 
@@ -683,15 +702,14 @@ mod tests {
         let overlapping = calls.enqueue(ToolCallId::new());
         let disjoint = calls.enqueue(ToolCallId::new());
 
-        first.admit(edit("a.txt"), &cancel).await.unwrap();
-        let waiting = overlapping.admit(edit("a.txt"), &cancel);
+        first.prepare(edit("a.txt"));
+        first.admit(&cancel).await.unwrap();
+        overlapping.prepare(edit("a.txt"));
+        let waiting = overlapping.admit(&cancel);
         tokio::pin!(waiting);
         assert!(waiting.as_mut().now_or_never().is_none());
-        disjoint
-            .admit(edit("b.txt"), &cancel)
-            .now_or_never()
-            .unwrap()
-            .unwrap();
+        disjoint.prepare(edit("b.txt"));
+        disjoint.admit(&cancel).now_or_never().unwrap().unwrap();
 
         drop(first);
         waiting.now_or_never().unwrap().unwrap();
@@ -713,24 +731,14 @@ mod tests {
         let old_target = calls.enqueue(ToolCallId::new());
 
         let root = wd.to_path_buf();
-        reader
-            .admit(
-                Box::new(move || {
-                    ToolCallEffects::read_only().with_path(&root, Some("alias.txt"), true, false)
-                }),
-                &cancel,
-            )
-            .await
-            .unwrap();
-        shell
-            .admit(
-                Box::new(|| {
-                    ToolCallEffects::new(EffectClass::ProcessExec, Exclusivity::Concurrent)
-                }),
-                &cancel,
-            )
-            .await
-            .unwrap();
+        reader.prepare(Box::new(move || {
+            ToolCallEffects::read_only().with_path(&root, Some("alias.txt"), true, false)
+        }));
+        reader.admit(&cancel).await.unwrap();
+        shell.prepare(Box::new(|| {
+            ToolCallEffects::new(EffectClass::ProcessExec, Exclusivity::Concurrent)
+        }));
+        shell.admit(&cancel).await.unwrap();
         std::os::unix::fs::symlink("a.txt", wd.join("new-alias")).unwrap();
         std::fs::rename(wd.join("new-alias"), wd.join("alias.txt")).unwrap();
         drop(shell);
@@ -742,8 +750,10 @@ mod tests {
                     .with_path(&root, Some(name), false, true)
             })
         };
-        let write_new = new_target.admit(write("a.txt"), &cancel);
-        let write_old = old_target.admit(write("b.txt"), &cancel);
+        new_target.prepare(write("a.txt"));
+        old_target.prepare(write("b.txt"));
+        let write_new = new_target.admit(&cancel);
+        let write_old = old_target.admit(&cancel);
         tokio::pin!(write_new, write_old);
         assert!(write_new.as_mut().now_or_never().is_none());
         assert!(write_old.as_mut().now_or_never().is_none());
@@ -759,20 +769,22 @@ mod tests {
         let first = calls.enqueue(ToolCallId::new());
         let serial = calls.enqueue(ToolCallId::new());
         let later = calls.enqueue(ToolCallId::new());
-        first.admit(edit("a.txt"), &cancel).await.unwrap();
+        first.prepare(edit("a.txt"));
+        first.admit(&cancel).await.unwrap();
 
         let serial_cancel = CancellationToken::new();
-        let later_effects = later.admit(edit("b.txt"), &cancel);
+        later.prepare(edit("b.txt"));
+        let later_effects = later.admit(&cancel);
         tokio::pin!(later_effects);
         assert!(
             later_effects.as_mut().now_or_never().is_none(),
             "earlier unresolved call"
         );
         {
-            let serial_effects = serial.admit(
-                Box::new(|| ToolCallEffects::for_permission(ToolPermission::Mcp)),
-                &serial_cancel,
-            );
+            serial.prepare(Box::new(|| {
+                ToolCallEffects::for_permission(ToolPermission::Mcp)
+            }));
+            let serial_effects = serial.admit(&serial_cancel);
             tokio::pin!(serial_effects);
             assert!(serial_effects.as_mut().now_or_never().is_none());
             assert!(

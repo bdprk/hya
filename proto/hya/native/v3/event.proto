@@ -77,6 +77,8 @@ message FileChange {
   bytes path = 1;
   FileState before = 2;
   bool observed = 3;
+  // True when the path is a resolved destination and must not be redirected.
+  bool pinned = 4;
 }
 
 message FileRestore {
@@ -85,6 +87,8 @@ message FileRestore {
   FileState saved = 3;
   bool observed = 4;
   optional string error = 5;
+  // Preserve the selected destination semantics across chained undos.
+  bool pinned = 6;
 }
 
 // Sequence zero identifies a transient event. Durable sequences are positive.

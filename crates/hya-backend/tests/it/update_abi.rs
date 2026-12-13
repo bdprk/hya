@@ -1127,9 +1127,11 @@ fn installed_hya_recovers_an_interrupted_runtime_swap() {
     fs::create_dir_all(env.prefix.join("lib")).unwrap();
     let old_bin = previous.join("bin/hya");
     fs::create_dir_all(old_bin.parent().unwrap()).unwrap();
-    fs::hard_link(hya_bin(), &old_bin).unwrap();
+    // Launch the hard link. A concurrent fork can briefly hold a copy's write
+    // descriptor open and make exec fail with ETXTBSY on Linux.
+    fs::copy(hya_bin(), &old_bin).unwrap();
     fs::create_dir_all(bin.parent().unwrap()).unwrap();
-    fs::copy(&old_bin, &bin).unwrap();
+    fs::hard_link(hya_bin(), &bin).unwrap();
     let old_inode = fs::metadata(&old_bin).unwrap().ino();
     // A retry sees the restored release as already installed and needs no archive.
     write(
