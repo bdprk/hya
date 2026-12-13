@@ -29,23 +29,54 @@ metadata, its file must also be regular and at most 16 MiB. A symlinked `.hya` o
 `.hya/tool-output` directory disables `artifact://` handles. Large tool results
 still show a shortened excerpt, with no full-output handle.
 
-Within one assistant message, shell calls can run together. A shell call waits for earlier
-writes, and later reads and writes wait for the shell call. Calls with disjoint known
-file targets can run in parallel. An unresolved effect or a session-control call runs
-alone within its batch. Other sessions schedule their own calls independently. Nested calls
+Within one assistant message, shell commands can overlap each other, reads,
+file creation and built-in `edit` calls without post-write normalizers.
+When a normalizer is registered, Hya finishes the edit and its file snapshot
+before starting a later shell command. A normalizer can restore the original
+contents, so undo needs to distinguish the edit from any subsequent shell write.
+Hya also runs `write` on existing files and tools that declare direct local
+writes separately from shell commands.
+Hya orders conflicting declared targets, including reads after writes to the same file.
+It does not infer paths from shell command text. Submit dependent commands in separate
+steps, for example finishing an edit before building the edited file. Exclusive calls,
+unresolved effects and session-control calls run alone in their batch. Other sessions
+schedule their own calls independently. Nested calls
 from one Code Mode program or native tool call follow the same dependency rules.
+
+A background job can continue after its shell call returns. If a post-write
+normalizer rewrites an existing file while a job is running in that session,
+Hya cannot tell which writer produced the final contents. In this case
+`/undo` reports the file as skipped and leaves it unchanged, even if the
+same undo also covers an earlier edit to that file. Wait for the job to
+finish before editing to avoid that ambiguity.
 
 `/undo` records structured file edits. Files changed only by foreground or background
 shell commands stay as they are when you undo a turn. Workspace watches can report
-shell changes before the next model round.
+shell changes before the next model round. Linux uses inotify and macOS uses
+kqueue. Both take an initial inventory, then reconcile changed paths per session.
+Nested tools can compare the opaque workspace state before and after a call.
+If the workspace cannot be watched, Hya checks known file timestamps and sizes
+and returns no state token. On macOS, files beyond the descriptor budget are
+checked by metadata during reconciliation.
+
+An enabled native bundle exporting the [workspace driver](../developers/native-abi.md#workspace-revisions-and-restore)
+extends `/undo` and `/redo` to its workspace, including any shell changes the
+driver captured. No command changes are needed. Local edits still use the built-in
+file snapshots. The response's file list covers local paths only. When the
+driver has already restored a file to its saved state, Hya reports success even
+if the local redo snapshot exceeded the size limit. In that case redo relies
+on the driver. Keep the same
+bundle and backing store available for the turns you want to restore. If the
+driver refuses a restore, the transcript remains in place. Earlier turns without
+driver checkpoints keep their original local restore behavior.
 
 The built-in `bash` tool defaults to a 120-second timeout. To allow a longer command, pass
 `timeout` explicitly in seconds (an integer from 1 to 86,400), for example
 `{"command":"cargo test","timeout":600}`. When the timeout expires, Bash kills the
 command's process group, closes the capture pipe, and returns the stdout and stderr
 captured so far with a timeout message. In tool results, `exit_code` is `null`,
-`timed_out` contains the explanation, and `metadata.timedOut` is `true`. Results
-above 30,000 bytes include an excerpt and a path to the full output in
+`timed_out` contains the explanation, and `metadata.timedOut` is `true`. Bash keeps
+up to 30,000 bytes in memory. Larger results include an excerpt and a path to the full output in
 `.hya/tool-output/`. Bash removes these output files after 7 days. If `.hya` or
 `.hya/tool-output` is a symlink, Bash writes nothing through it: the full output
 stays in an owner-only (`0700` directory, `0600` file) temporary file in the OS
@@ -54,7 +85,7 @@ that file; the 7-day cleanup covers only `.hya/tool-output/`.
 
 Foreground Bash captures stdout and stderr through a pipe and saves at most 64 MiB
 (67,108,864 bytes). If output exceeds the cap, Bash stops the running command's
-process group and closes the pipe. On Linux, when output exceeds the cap, on timeout,
+process group and closes the pipe. On Linux and macOS, when output exceeds the cap, on timeout,
 or on cancellation, Bash also signals pipe holders identified as descendants of
 this call. Closing the pipe cuts off output even from processes whose descriptors
 Bash cannot inspect. The cap notice appears in `status` and at the start of `output`.
@@ -63,8 +94,8 @@ capture stop returns `exit_code: null`.
 
 When the shell exits, Bash returns the result after collecting buffered output.
 It discards subsequent descendant output until the pipe closes or the combined
-output exceeds the cap. At that point Bash closes the pipe and, on Linux,
-signals scoped holders individually. On Linux, if the call leaves tool processes
+output exceeds the cap. At that point Bash closes the pipe and, on Linux and macOS,
+signals scoped holders individually. On Linux and macOS, if the call leaves tool processes
 running, Bash appends a warning that they stop when hya exits. Start persistent
 processes with `background: true, service: true`.
 The headless [run time budget](../advanced/automation.md#1-one-shot-scripting--ci-hya-exec-and-hya--p)
@@ -140,13 +171,17 @@ The environment variable `HYA_JOB_ID` holds the job id.
 
 ### When the hya process dies
 
-On Linux, foreground commands and finite background jobs are cleaned up when the hya
+On Linux and macOS, foreground commands and finite background jobs are cleaned up when the hya
 process that runs them exits (`hya server`, or `hya exec` and `hya -p` when no server owns
 the database), even after `kill -9`, the OOM killer, or a crash. This includes processes
 that left the process group with `setsid` or a double fork.
 
 These tool processes carry `HYA_TOOL_OWNER=<pid namespace>:<pid>:<start time>`,
-which names the hya process that owns it; child processes inherit it. Two mechanisms use it:
+which identifies the owning hya process. Linux uses the PID namespace inode
+and start time in clock ticks since boot. macOS uses namespace `0` and start
+time in microseconds since the Unix epoch. Children inherit the marker. On
+macOS a descriptor also identifies tools when the OS hides their environment.
+Two mechanisms use this identity.
 
 - **Watchdog.** Before its first owned `bash` command, a hya process starts a small helper,
   `hya __reap-tools <owner>`, in its own session. The helper waits for the owner to exit and
@@ -161,18 +196,21 @@ A process is signalled only if it belongs to the same user and PID namespace and
 `HYA_TOOL_OWNER` whose owner is no longer running. The owner's PID and start time are both
 compared, so a reused PID does not keep orphans alive or protect a dead owner's processes.
 Several hya processes on one machine (profiles, servers, `hya exec` next to a server) never
-stop each other's tool processes while their owner runs. A process that removes
-`HYA_TOOL_OWNER` from its environment, for example `env -u HYA_TOOL_OWNER cmd &`, opts out
-and survives hya. `hya server start` run from a `bash` command also starts the server
-without the marker, so the server outlives the hya process that ran the command.
-Likewise, a job with `service: true` starts in its own process session with
-`HYA_TOOL_OWNER` removed, so the watchdog and startup sweep leave it running.
+stop each other's tool processes while their owner runs. If the OS denies access
+to process identity, Hya skips that process. On macOS clearing the environment
+alone may leave the inherited descriptor in place. A detached process that
+closes this descriptor may be absent from the immediate warning. If macOS
+also hides its environment, Hya cannot identify it for cleanup.
+
+To keep a process running after exit on either platform, use `background: true`
+with `service: true`. This starts the job in its own session without ownership
+markers. A server started with `hya server start` also outlives the invoking tool.
 
 Hya does not use `PR_SET_PDEATHSIG`: Linux sends that signal when the *thread* that started
 the child exits, not the process, so it would kill healthy commands when a runtime worker
-thread retires, and it does not reach grandchildren. Other platforms have no watchdog or
-sweep; there, tool processes are stopped only when hya stops them (timeout, cancellation,
-`job` `stop`, or shutdown).
+thread retires, and it does not reach grandchildren. Outside Linux and macOS, Hya
+stops tools only on timeout, cancellation,
+`job` `stop`, or shutdown.
 
 ---
 

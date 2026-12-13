@@ -1531,6 +1531,7 @@ for line in sys.stdin:
             prompt_cache: false,
             headers: BTreeMap::new(),
             compat: json!({}),
+            proxy: None,
         }
     }
 
@@ -1927,6 +1928,7 @@ for line in sys.stdin:
                     prompt_cache: false,
                     headers: BTreeMap::new(),
                     compat: json!({}),
+                    proxy: None,
                 },
                 Duration::from_secs(5),
             )

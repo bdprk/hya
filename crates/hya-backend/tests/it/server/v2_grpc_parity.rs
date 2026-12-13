@@ -581,6 +581,20 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
         tonic::Code::Unavailable,
     );
     covered.insert("Auth.ListProviderAuth");
+    assert_err(
+        get_json(&app, "/v2/auth/provider-types").await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+    );
+    assert_eq!(
+        grpc_code(
+            AuthClient::new(ch.clone())
+                .list_provider_types(pb::ListProviderTypesRequest {})
+                .await
+        ),
+        tonic::Code::Unavailable,
+    );
+    covered.insert("Auth.ListProviderTypes");
     check!(
         BundleApiClient::list_bundle_apis,
         ListBundleApisRequest,
@@ -588,6 +602,20 @@ async fn every_list_rpc_has_http_grpc_page_parity() {
         "/v2/bundle-apis",
         sd.clone()
     );
+    assert_err(
+        get_json(&app, "/v2/bundle-registries").await,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+    );
+    assert_eq!(
+        grpc_code(
+            CatalogClient::new(ch.clone())
+                .list_bundle_registries(pb::ListBundleRegistriesRequest::default())
+                .await
+        ),
+        tonic::Code::Unavailable,
+    );
+    covered.insert("Catalog.ListBundleRegistries");
     assert_err(
         get_json(&app, "/v2/bundles").await,
         StatusCode::SERVICE_UNAVAILABLE,

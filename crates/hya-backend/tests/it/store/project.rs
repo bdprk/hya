@@ -424,6 +424,7 @@ fn files_changed(session: SessionId, path: &str, before: FileState) -> Event {
             path: path.to_string(),
             before,
             observed: false,
+            pinned: false,
         }],
     }
 }

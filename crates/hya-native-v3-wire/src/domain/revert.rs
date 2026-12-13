@@ -40,18 +40,21 @@ pub_struct! {
     FileChange {
         path: String, before: FileState,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] observed: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pinned: bool,
     };
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     FileRestore {
         path: String, restored: FileState, saved: FileState,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] observed: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")] error: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pinned: bool,
     };
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     FileChangeRecord {
         #[serde(default, skip_serializing_if = "Option::is_none")] call: Option<ToolCallId>,
         path: String, before: FileState,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")] observed: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] pinned: bool,
     };
     #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     RevertProjection {
@@ -61,7 +64,7 @@ pub_struct! {
 }
 
 impl FileRestore {
-    /// Whether undo left a recoverable file state for redo.
+    /// Whether local snapshots alone can redo this file.
     #[must_use]
     pub fn can_redo(&self) -> bool {
         self.error.is_none() && self.restored.restorable() && self.saved.restorable()
@@ -71,12 +74,17 @@ impl FileRestore {
     pub fn merge_undos(current: &mut Vec<Self>, previous: Vec<Self>) {
         for old in previous {
             match current.iter_mut().find(|file| file.path == old.path) {
-                Some(file) if old.can_redo() && file.saved == old.restored => {
-                    if file.can_redo() {
-                        file.saved = old.saved;
-                    } else {
-                        // The second undo left the earlier snapshot in place.
+                Some(file) if old.error.is_none() && old.restored.restorable() => {
+                    if file.error.is_some()
+                        || !file.restored.restorable() && file.saved == old.restored
+                    {
+                        // A failed or skipped undo left the previous destination in place.
                         *file = old;
+                    } else if file.saved == old.restored {
+                        // A driver can restore a saved state omitted from local storage.
+                        file.saved = old.saved;
+                        // Redo must honor the destination required by either snapshot.
+                        file.pinned |= old.pinned;
                     }
                 }
                 Some(_) => {}

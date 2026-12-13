@@ -48,6 +48,7 @@ mod project_scope;
 pub(crate) mod provider_control;
 /// Provider kinds the runtime routes, by config `kind` label.
 pub mod provider_kinds;
+pub(crate) mod provider_login;
 /// Live Tier 1 in-process hot-reload coordinator (`ServerReloader`).
 pub(crate) mod reload;
 /// Runtime assembly: store, engine, native bundles, and the server runtime.

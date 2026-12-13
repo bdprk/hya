@@ -259,8 +259,9 @@ async fn additional_roots_keep_grants_local_and_inherit_to_children() {
 
     let engine = super::read_in_code_tests::engine().await;
     let dir = tempfile::tempdir().unwrap();
-    let cwd = dir.path().join("cwd");
-    let more = dir.path().join("more");
+    let base = dir.path().canonicalize().unwrap();
+    let cwd = base.join("cwd");
+    let more = base.join("more");
     for p in [&cwd, &more] {
         std::fs::create_dir(p).unwrap();
     }

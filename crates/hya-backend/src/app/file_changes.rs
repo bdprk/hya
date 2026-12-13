@@ -164,6 +164,12 @@ impl FileChanges {
         let mut targets = Targets::new();
         for (p, mode) in paths {
             let p = cwd.join(p);
+            #[cfg(target_os = "macos")]
+            let p = if mode == WatchPath::Tree {
+                event_tree_path(&mut targets, &p).unwrap_or(p)
+            } else {
+                p
+            };
             match mode {
                 WatchPath::File => add_file_target(&mut targets, &p),
                 WatchPath::PluginTree => {
@@ -241,6 +247,92 @@ impl FileChanges {
         self.unreliable
             .store(st.polling.is_none(), Ordering::Release);
     }
+}
+
+// FSEvents reports physical paths (e.g. /private/var for /var). Resolve
+// the longest existing prefix even when a project has no .hya/bundles yet,
+// so the first creation matches the non-recursive ancestor watch as well.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn event_tree_path(targets: &mut Targets, path: &Path) -> Option<PathBuf> {
+    // lstat follows the final link when its spelling ends in a slash.
+    for ancestor in path.components().as_path().ancestors() {
+        if let Ok(mut resolved) = ancestor.canonicalize() {
+            // Replacing any link on the way to the tree is reported in
+            // its physical parent, outside the previously resolved tree.
+            if resolved != ancestor {
+                for link in ancestor.ancestors().filter(|p| p.is_symlink()) {
+                    let name = link.parent()?.canonicalize().ok()?.join(link.file_name()?);
+                    targets.insert((name, WatchPath::File));
+                }
+            }
+            if ancestor != path {
+                resolved.push(path.strip_prefix(ancestor).ok()?);
+            }
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn tree_watch_tracks_the_link_and_its_current_destination() -> std::io::Result<()> {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let link = root.join("bundles");
+    for name in ["one", "two"] {
+        let dest = root.join(name);
+        std::fs::create_dir_all(dest.join("skills"))?;
+        symlink(&dest, root.join("next"))?;
+        std::fs::rename(root.join("next"), &link)?;
+        let mut targets = Targets::new();
+        for suffix in ["", "skills", "missing"] {
+            targets.clear();
+            assert_eq!(
+                event_tree_path(&mut targets, &link.join(suffix)),
+                Some(dest.join(suffix))
+            );
+            assert!(targets.contains(&(link.clone(), WatchPath::File)));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn fsevents_observes_retargeted_skill_tree() -> std::io::Result<()> {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let link = root.join(".hya");
+    let tree = link.join("skills");
+    for dest in ["one", "two"] {
+        std::fs::create_dir_all(root.join(dest).join("skills"))?;
+    }
+    symlink(root.join("one"), &link)?;
+    let changes = FileChanges::new();
+    for replace in [true, false] {
+        changes.set_paths([(tree.clone(), WatchPath::Tree)]);
+        let start = changes
+            .native_generation()
+            .ok_or_else(|| std::io::Error::other("native watch unavailable"))?;
+        if replace {
+            symlink(root.join("two"), root.join("next"))?;
+            std::fs::rename(root.join("next"), &link)?;
+        } else {
+            std::fs::write(root.join("two/skills/SKILL.md"), "skill")?;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while changes.native_generation() == Some(start) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            changes.native_generation().is_some_and(|g| g > start),
+            "replace={replace}"
+        );
+    }
+    Ok(())
 }
 
 fn dir_id(p: &Path) -> Option<FileIdentity> {

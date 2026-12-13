@@ -1817,16 +1817,17 @@ impl SessionEngine {
         )
         .await?;
         if finish != FinishReason::Cancelled {
-            self.end_turn_message(
-                ctx.claim(),
-                ctx.session,
-                ctx.message,
-                finish,
-                None,
-                None,
-                None,
-            )
-            .await?;
+            return self
+                .end_turn_message(
+                    ctx.claim(),
+                    ctx.session,
+                    ctx.message,
+                    finish,
+                    None,
+                    None,
+                    None,
+                )
+                .await;
         }
         Ok(finish)
     }
@@ -2017,23 +2018,21 @@ impl SessionEngine {
                 drop(proj);
                 (Some(bound_agent), Some(m))
             };
+            let before =
+                super::workspace::checkpoint(&binding, session, message, "before", &cancel).await;
             let guard = self.turn_gate.message_guard(session).await;
             if cancel.is_cancelled() {
                 return Ok(FinishReason::Cancelled);
             }
-            let started = self
-                .commit_events(
-                    actor_claim,
-                    session,
-                    vec![Event::MessageStarted {
-                        session,
-                        message,
-                        role: Role::Assistant,
-                        agent: agent_attr,
-                        model: model_attr,
-                    }],
-                )
-                .await?;
+            let mut events = vec![Event::MessageStarted {
+                session,
+                message,
+                role: Role::Assistant,
+                agent: agent_attr,
+                model: model_attr,
+            }];
+            events.extend(before?);
+            let started = self.commit_events(actor_claim, session, events).await?;
             drop(guard);
             self.emit_committed(started).await;
             let proj = self.store.read_projection_core(session).await?;
@@ -2188,16 +2187,17 @@ impl SessionEngine {
                 }
                 let finish = out?;
                 if finish != FinishReason::Cancelled {
-                    self.end_turn_message(
-                        actor_claim,
-                        session,
-                        message,
-                        finish,
-                        None,
-                        h.s.total_tokens,
-                        None,
-                    )
-                    .await?;
+                    return self
+                        .end_turn_message(
+                            actor_claim,
+                            session,
+                            message,
+                            finish,
+                            None,
+                            h.s.total_tokens,
+                            None,
+                        )
+                        .await;
                 }
                 Ok(finish)
             });

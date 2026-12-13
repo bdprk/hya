@@ -845,6 +845,12 @@ pub struct ProviderSummary {
     #[prost(uint32, tag = "9")]
     #[serde(rename = "modelCount", skip_serializing_if = "crate::protojson::is_default")]
     pub model_count: u32,
+    /// Config `proxy`: the `<http://`> or `<https://`> proxy this provider's
+    /// requests go through; empty when unset (the `HTTPS_PROXY` environment
+    /// applies). Credentials in the URL are replaced by `***`.
+    #[prost(string, tag = "10")]
+    #[serde(rename = "proxy", skip_serializing_if = "String::is_empty")]
+    pub proxy: ::prost::alloc::string::String,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -937,7 +943,7 @@ pub struct UpsertProviderRequest {
     pub provider_id: ::prost::alloc::string::String,
     /// Protocol kind: one of `ListProvidersResponse.protocols` or one of its
     /// aliases (`openai-compatible` and `openai-completion` for `openai`);
-    /// another value is rejected with `PROVIDER_INVALID_REQUEST`.
+    /// another value is rejected with `invalid_argument`.
     #[prost(string, tag = "3")]
     #[serde(rename = "kind", skip_serializing_if = "String::is_empty")]
     pub kind: ::prost::alloc::string::String,
@@ -951,6 +957,14 @@ pub struct UpsertProviderRequest {
     #[prost(string, optional, tag = "5")]
     #[serde(rename = "apiKey", skip_serializing_if = "Option::is_none")]
     pub api_key: ::core::option::Option<::prost::alloc::string::String>,
+    /// `<http://`> or `<https://`> proxy to send this provider's requests through
+    /// (for example `<http://127.0.0.1:7890`>), overriding `HTTPS_PROXY`. Absent
+    /// keeps the current setting; empty removes it; a value is written to the
+    /// provider's `models.toml` entry. Another scheme is rejected with
+    /// `invalid_argument`.
+    #[prost(string, optional, tag = "6")]
+    #[serde(rename = "proxy", skip_serializing_if = "Option::is_none")]
+    pub proxy: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1203,6 +1217,187 @@ pub struct BundleChange {
     #[prost(message, optional, tag = "2")]
     #[serde(rename = "refresh", skip_serializing_if = "Option::is_none")]
     pub refresh: ::core::option::Option<RefreshBundlesResponse>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct InstallRegistryBundleRequest {
+    /// Directory scope of the refresh that follows.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "directory", skip_serializing_if = "String::is_empty")]
+    pub directory: ::prost::alloc::string::String,
+    /// Bundle id (`publisher/name`), optionally pinned as `publisher/name@1.2.3`.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "bundle", skip_serializing_if = "String::is_empty")]
+    pub bundle: ::prost::alloc::string::String,
+    /// When omitted, use the first registry offering each requested id and version.
+    #[prost(string, tag = "3")]
+    #[serde(rename = "registry", skip_serializing_if = "String::is_empty")]
+    pub registry: ::prost::alloc::string::String,
+    /// Replace installed bundles that claim the same namespace.
+    #[prost(bool, tag = "4")]
+    #[serde(rename = "overwrite", skip_serializing_if = "crate::protojson::is_default")]
+    pub overwrite: bool,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UpdateBundlesRequest {
+    /// Directory scope of the refresh that follows.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "directory", skip_serializing_if = "String::is_empty")]
+    pub directory: ::prost::alloc::string::String,
+    /// Releases to install, each `publisher/name@1.2.3` (or `publisher/name`
+    /// for the newest), one per bundle; a client sends the releases it showed.
+    #[prost(string, repeated, tag = "2")]
+    #[serde(rename = "bundles", skip_serializing_if = "Vec::is_empty")]
+    pub bundles: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// When omitted, use the first registry offering each requested id and version.
+    #[prost(string, tag = "3")]
+    #[serde(rename = "registry", skip_serializing_if = "String::is_empty")]
+    pub registry: ::prost::alloc::string::String,
+}
+/// The bundles an update installed and the one refresh that followed.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BundlesUpdate {
+    /// Ids of the requested bundles, in request order.
+    #[prost(string, repeated, tag = "1")]
+    #[serde(rename = "bundleIds", skip_serializing_if = "Vec::is_empty")]
+    pub bundle_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "2")]
+    #[serde(rename = "refresh", skip_serializing_if = "Option::is_none")]
+    pub refresh: ::core::option::Option<RefreshBundlesResponse>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct ListBundleRegistriesRequest {}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListBundleRegistriesResponse {
+    /// In the order installs try them.
+    #[prost(message, repeated, tag = "1")]
+    #[serde(rename = "registries", skip_serializing_if = "Vec::is_empty")]
+    pub registries: ::prost::alloc::vec::Vec<BundleRegistryInfo>,
+}
+/// One bundle registry.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BundleRegistryInfo {
+    /// Name `--registry` and `registry` fields take; `official` is hya's own.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "name", skip_serializing_if = "String::is_empty")]
+    pub name: ::prost::alloc::string::String,
+    /// Root URL of the registry (it serves `v2/index.json`).
+    #[prost(string, tag = "2")]
+    #[serde(rename = "url", skip_serializing_if = "String::is_empty")]
+    pub url: ::prost::alloc::string::String,
+    /// hya's official registry, whose artifacts must carry Sigstore proofs.
+    #[prost(bool, tag = "3")]
+    #[serde(rename = "official", skip_serializing_if = "crate::protojson::is_default")]
+    pub official: bool,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AddBundleRegistryRequest {
+    /// ASCII letters, digits, `-`, `_` and `.`.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "name", skip_serializing_if = "String::is_empty")]
+    pub name: ::prost::alloc::string::String,
+    /// Root URL: `<https://`,> `<http://`> on a loopback host, or `file://`.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "url", skip_serializing_if = "String::is_empty")]
+    pub url: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RemoveBundleRegistryRequest {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "name", skip_serializing_if = "String::is_empty")]
+    pub name: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RemoveBundleRegistryResponse {
+    /// The registries left, in order.
+    #[prost(message, repeated, tag = "1")]
+    #[serde(rename = "registries", skip_serializing_if = "Vec::is_empty")]
+    pub registries: ::prost::alloc::vec::Vec<BundleRegistryInfo>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SearchRegistryBundlesRequest {
+    /// Matched case-insensitively against id, summary, tags and capabilities;
+    /// empty lists every bundle.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "query", skip_serializing_if = "String::is_empty")]
+    pub query: ::prost::alloc::string::String,
+    /// Only this registry; empty searches all of them.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "registry", skip_serializing_if = "String::is_empty")]
+    pub registry: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SearchRegistryBundlesResponse {
+    /// Sorted by registry order, then id.
+    #[prost(message, repeated, tag = "1")]
+    #[serde(rename = "bundles", skip_serializing_if = "Vec::is_empty")]
+    pub bundles: ::prost::alloc::vec::Vec<RegistryBundle>,
+    /// Registries that could not be read.
+    #[prost(message, repeated, tag = "2")]
+    #[serde(rename = "errors", skip_serializing_if = "Vec::is_empty")]
+    pub errors: ::prost::alloc::vec::Vec<BundleRegistryError>,
+}
+/// One bundle a registry offers, from its index.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RegistryBundle {
+    /// `publisher/name`.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "id", skip_serializing_if = "String::is_empty")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    #[serde(rename = "summary", skip_serializing_if = "String::is_empty")]
+    pub summary: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    #[serde(rename = "latestVersion", skip_serializing_if = "String::is_empty")]
+    pub latest_version: ::prost::alloc::string::String,
+    /// `js`, `python`, `native`, ...
+    #[prost(string, tag = "4")]
+    #[serde(rename = "runtimeKind", skip_serializing_if = "String::is_empty")]
+    pub runtime_kind: ::prost::alloc::string::String,
+    /// `official`, `verified`, `community` or `local`.
+    #[prost(string, tag = "5")]
+    #[serde(rename = "trustTier", skip_serializing_if = "String::is_empty")]
+    pub trust_tier: ::prost::alloc::string::String,
+    /// What it contributes, such as `providers` or `agents`.
+    #[prost(string, repeated, tag = "6")]
+    #[serde(rename = "capabilities", skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "7")]
+    #[serde(rename = "tags", skip_serializing_if = "Vec::is_empty")]
+    pub tags: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Platforms with a prebuilt archive; `any` for every platform.
+    #[prost(string, repeated, tag = "8")]
+    #[serde(rename = "supportedTargets", skip_serializing_if = "Vec::is_empty")]
+    pub supported_targets: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Registry that lists it.
+    #[prost(string, tag = "9")]
+    #[serde(rename = "registry", skip_serializing_if = "String::is_empty")]
+    pub registry: ::prost::alloc::string::String,
+    /// Version in the user registry; empty when not installed there.
+    #[prost(string, tag = "10")]
+    #[serde(rename = "installedVersion", skip_serializing_if = "String::is_empty")]
+    pub installed_version: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BundleRegistryError {
+    #[prost(string, tag = "1")]
+    #[serde(rename = "registry", skip_serializing_if = "String::is_empty")]
+    pub registry: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    #[serde(rename = "message", skip_serializing_if = "String::is_empty")]
+    pub message: ::prost::alloc::string::String,
 }
 #[derive(serde::Serialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1713,6 +1908,27 @@ pub struct ListTuiExtensionsResponse {
     )]
     pub generation: u64,
 }
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RemoveProviderRequest {
+    /// Provider to remove.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "providerId", skip_serializing_if = "String::is_empty")]
+    pub provider_id: ::prost::alloc::string::String,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RemoveProviderResponse {
+    /// Whether `models.toml` had an entry for the provider.
+    #[prost(bool, tag = "1")]
+    #[serde(rename = "removed", skip_serializing_if = "crate::protojson::is_default")]
+    pub removed: bool,
+    /// `config.toml` keys that still name a model of the provider (such as
+    /// `default_model`); they fail until changed.
+    #[prost(string, repeated, tag = "2")]
+    #[serde(rename = "references", skip_serializing_if = "Vec::is_empty")]
+    pub references: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
 /// Authentication state of a provider route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -2012,6 +2228,36 @@ pub mod catalog_client {
                 .insert(GrpcMethod::new("hya.v2.Catalog", "RefreshProvider"));
             self.inner.unary(req, path, codec).await
         }
+        /// Remove a provider from `models.toml` together with its saved
+        /// credentials and cached models (what `hya provider remove` does), and
+        /// apply it live. An environment key alone does not restore a removed
+        /// provider entry. Automatic discovery of local providers still applies.
+        ///
+        /// hya.http: DELETE /v2/providers/{provider_id}
+        pub async fn remove_provider(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RemoveProviderRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::RemoveProviderResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Catalog/RemoveProvider",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Catalog", "RemoveProvider"));
+            self.inner.unary(req, path, codec).await
+        }
         /// Refresh the installed-bundle catalog and the directory's Project
         /// overlay now instead of at the next bind, and report what is published.
         /// A generation that fails to prepare (for example a bundle process that
@@ -2149,6 +2395,177 @@ pub mod catalog_client {
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(GrpcMethod::new("hya.v2.Catalog", "SetBundleEnabled"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Install a bundle from a bundle registry into the user registry (what
+        /// `hya bundle install [--registry NAME] ID[@VERSION] -y` does): resolve
+        /// its prerequisites, download and verify the archives for this machine,
+        /// install them as one batch, then refresh the scope. Installing a newer
+        /// version of an installed bundle replaces it, so this also upgrades.
+        ///
+        /// hya.http: POST /v2/bundles:install-from-registry
+        pub async fn install_registry_bundle(
+            &mut self,
+            request: impl tonic::IntoRequest<super::InstallRegistryBundleRequest>,
+        ) -> std::result::Result<tonic::Response<super::BundleChange>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Catalog/InstallRegistryBundle",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Catalog", "InstallRegistryBundle"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Install or update a batch of bundles from the registries. Resolve
+        /// their prerequisites together, download and verify every archive,
+        /// commit the whole batch in one transaction, then refresh the scope once.
+        /// If any release cannot be installed, none is. Profile files are unchanged.
+        ///
+        /// hya.http: POST /v2/bundles:update
+        pub async fn update_bundles(
+            &mut self,
+            request: impl tonic::IntoRequest<super::UpdateBundlesRequest>,
+        ) -> std::result::Result<tonic::Response<super::BundlesUpdate>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Catalog/UpdateBundles",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Catalog", "UpdateBundles"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// The bundle registries installs read from, in the order they are tried
+        /// (what `hya bundle registry list` shows): hya's `official` registry
+        /// first unless it was removed, then the added ones.
+        ///
+        /// hya.http: GET /v2/bundle-registries
+        pub async fn list_bundle_registries(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ListBundleRegistriesRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ListBundleRegistriesResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Catalog/ListBundleRegistries",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Catalog", "ListBundleRegistries"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Add a bundle registry, or point an existing name at a new URL
+        /// (`hya bundle registry add NAME URL`). The list is shared by every
+        /// profile of this user.
+        ///
+        /// hya.http: PUT /v2/bundle-registries/{name}
+        pub async fn add_bundle_registry(
+            &mut self,
+            request: impl tonic::IntoRequest<super::AddBundleRegistryRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::BundleRegistryInfo>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Catalog/AddBundleRegistry",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Catalog", "AddBundleRegistry"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Remove a bundle registry (`hya bundle registry remove NAME`); removing
+        /// `official` turns hya's registry off until it is added again. Installed
+        /// bundles stay installed.
+        ///
+        /// hya.http: DELETE /v2/bundle-registries/{name}
+        pub async fn remove_bundle_registry(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RemoveBundleRegistryRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::RemoveBundleRegistryResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Catalog/RemoveBundleRegistry",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Catalog", "RemoveBundleRegistry"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Bundles the registries offer (`hya bundle search`), read from each
+        /// registry's index. A registry that cannot be read is reported in
+        /// `errors`; the others are still listed.
+        ///
+        /// hya.http: GET /v2/registry-bundles
+        pub async fn search_registry_bundles(
+            &mut self,
+            request: impl tonic::IntoRequest<super::SearchRegistryBundlesRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::SearchRegistryBundlesResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Catalog/SearchRegistryBundles",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Catalog", "SearchRegistryBundles"));
             self.inner.unary(req, path, codec).await
         }
         /// Write one model's entry (with its metadata overrides) into the
@@ -2467,6 +2884,479 @@ pub struct RemoveProviderAuthResponse {
     #[serde(rename = "provider", skip_serializing_if = "Option::is_none")]
     pub provider: ::core::option::Option<ProviderInfo>,
 }
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct ListProviderTypesRequest {}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListProviderTypesResponse {
+    /// Presets first, then custom protocols, then sign-in flows.
+    #[prost(message, repeated, tag = "1")]
+    #[serde(rename = "types", skip_serializing_if = "Vec::is_empty")]
+    pub types: ::prost::alloc::vec::Vec<ProviderType>,
+}
+/// One kind of provider a person can add.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProviderType {
+    /// Stable id: `preset:<id>` for a hya preset, `protocol:<kind>` for a
+    /// custom endpoint, `bundle:<kind>` for a provider a bundle runs itself
+    /// (a process provider, such as one that drives a local CLI), or
+    /// `sign-in:<oauth_type>` for a sign-in flow.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "id", skip_serializing_if = "String::is_empty")]
+    pub id: ::prost::alloc::string::String,
+    /// Short name for a picker.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "label", skip_serializing_if = "String::is_empty")]
+    pub label: ::prost::alloc::string::String,
+    /// One line on what the type is for.
+    #[prost(string, tag = "3")]
+    #[serde(rename = "description", skip_serializing_if = "String::is_empty")]
+    pub description: ::prost::alloc::string::String,
+    /// How it authenticates.
+    #[prost(enumeration = "ProviderTypeAuth", tag = "4")]
+    #[serde(
+        rename = "auth",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::ProviderTypeAuth>::ser"
+    )]
+    pub auth: i32,
+    /// Protocol `kind` the provider entry uses.
+    #[prost(string, tag = "5")]
+    #[serde(rename = "kind", skip_serializing_if = "String::is_empty")]
+    pub kind: ::prost::alloc::string::String,
+    /// Provider id to suggest for a new provider; the person may change it.
+    #[prost(string, tag = "6")]
+    #[serde(rename = "suggestedProviderId", skip_serializing_if = "String::is_empty")]
+    pub suggested_provider_id: ::prost::alloc::string::String,
+    /// For `PROVIDER_TYPE_AUTH_SIGN_IN`: the flow's `oauth_type`.
+    #[prost(string, tag = "7")]
+    #[serde(rename = "oauthType", skip_serializing_if = "String::is_empty")]
+    pub oauth_type: ::prost::alloc::string::String,
+    /// For a sign-in flow: whether it can finish through hya's loopback
+    /// listener, which needs a browser on the server's machine.
+    #[prost(bool, tag = "8")]
+    #[serde(
+        rename = "supportsLoopback",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub supports_loopback: bool,
+    /// The form to show, in order. Keys a client passes on: `provider_id`,
+    /// `base_url`, `api_key` and `proxy` to `UpsertProvider`, and
+    /// `provider_id`, `label`, `base_url` and `proxy` to `StartProviderLogin`.
+    #[prost(message, repeated, tag = "9")]
+    #[serde(rename = "fields", skip_serializing_if = "Vec::is_empty")]
+    pub fields: ::prost::alloc::vec::Vec<FormField>,
+    /// Bundle that registered the protocol or sign-in flow, such as
+    /// `anyin233/agy`; empty for hya's built-in protocol and presets. A type
+    /// appears when its bundle is enabled and leaves when it is removed.
+    #[prost(string, tag = "10")]
+    #[serde(rename = "bundleId", skip_serializing_if = "String::is_empty")]
+    pub bundle_id: ::prost::alloc::string::String,
+    /// Only offer this flow to clients with a browser on the server's machine.
+    #[prost(bool, tag = "11")]
+    #[serde(
+        rename = "requiresLoopback",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub requires_loopback: bool,
+}
+/// One field of a form a server or bundle asks a client to show.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FormField {
+    /// Key the value is returned under.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "key", skip_serializing_if = "String::is_empty")]
+    pub key: ::prost::alloc::string::String,
+    /// Label shown beside the field.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "label", skip_serializing_if = "String::is_empty")]
+    pub label: ::prost::alloc::string::String,
+    /// One line of help under the label.
+    #[prost(string, tag = "3")]
+    #[serde(rename = "help", skip_serializing_if = "String::is_empty")]
+    pub help: ::prost::alloc::string::String,
+    /// What the field holds.
+    #[prost(enumeration = "FormFieldKind", tag = "4")]
+    #[serde(
+        rename = "kind",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::FormFieldKind>::ser"
+    )]
+    pub kind: i32,
+    /// Whether a value is needed to go on.
+    #[prost(bool, tag = "5")]
+    #[serde(rename = "required", skip_serializing_if = "crate::protojson::is_default")]
+    pub required: bool,
+    /// Value to start with; empty for none.
+    #[prost(string, tag = "6")]
+    #[serde(rename = "defaultValue", skip_serializing_if = "String::is_empty")]
+    pub default_value: ::prost::alloc::string::String,
+    /// Hint shown while the field is empty.
+    #[prost(string, tag = "7")]
+    #[serde(rename = "placeholder", skip_serializing_if = "String::is_empty")]
+    pub placeholder: ::prost::alloc::string::String,
+    /// For `FORM_FIELD_KIND_CHOICE`: the allowed values.
+    #[prost(string, repeated, tag = "8")]
+    #[serde(rename = "choices", skip_serializing_if = "Vec::is_empty")]
+    pub choices: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct StartProviderLoginRequest {
+    /// Provider id the account is saved under; created in `models.toml` when
+    /// missing.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "providerId", skip_serializing_if = "String::is_empty")]
+    pub provider_id: ::prost::alloc::string::String,
+    /// Sign-in flow, a `ProviderType.oauth_type`.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "oauthType", skip_serializing_if = "String::is_empty")]
+    pub oauth_type: ::prost::alloc::string::String,
+    /// The client runs on the server's machine, so a browser it opens can
+    /// reach the server's loopback listener. When false, a flow that offers a
+    /// pasted code uses it instead. A flow with requires_loopback is rejected.
+    #[prost(bool, tag = "3")]
+    #[serde(rename = "local", skip_serializing_if = "crate::protojson::is_default")]
+    pub local: bool,
+    /// Optional account label (`[a-z0-9][a-z0-9_-]*`, not all digits).
+    #[prost(string, tag = "4")]
+    #[serde(rename = "label", skip_serializing_if = "String::is_empty")]
+    pub label: ::prost::alloc::string::String,
+    /// Add another account instead of replacing the active one.
+    #[prost(bool, tag = "5")]
+    #[serde(rename = "newAccount", skip_serializing_if = "crate::protojson::is_default")]
+    pub new_account: bool,
+    /// Sign in again to this existing account id.
+    #[prost(uint32, optional, tag = "6")]
+    #[serde(rename = "account", skip_serializing_if = "Option::is_none")]
+    pub account: ::core::option::Option<u32>,
+    /// Endpoint override for this account; empty keeps the flow's.
+    #[prost(string, tag = "7")]
+    #[serde(rename = "baseUrl", skip_serializing_if = "String::is_empty")]
+    pub base_url: ::prost::alloc::string::String,
+    /// `<http://`> or `<https://`> proxy for this provider. The sign-in's own HTTP
+    /// goes through it, and it is written to the provider's `models.toml`
+    /// entry. Absent or empty keeps the entry's current `proxy`, if any.
+    #[prost(string, optional, tag = "8")]
+    #[serde(rename = "proxy", skip_serializing_if = "Option::is_none")]
+    pub proxy: ::core::option::Option<::prost::alloc::string::String>,
+}
+/// One step that needs the person.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProviderLoginStep {
+    /// Page to open; empty when the step only asks for `fields`.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "url", skip_serializing_if = "String::is_empty")]
+    pub url: ::prost::alloc::string::String,
+    /// Code to type on that page (device-code flows).
+    #[prost(string, tag = "2")]
+    #[serde(rename = "verificationCode", skip_serializing_if = "String::is_empty")]
+    pub verification_code: ::prost::alloc::string::String,
+    /// How the flow waits.
+    #[prost(enumeration = "ProviderLoginWait", tag = "3")]
+    #[serde(
+        rename = "wait",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::ProviderLoginWait>::ser"
+    )]
+    pub wait: i32,
+    /// Instructions from the flow.
+    #[prost(string, tag = "4")]
+    #[serde(rename = "message", skip_serializing_if = "String::is_empty")]
+    pub message: ::prost::alloc::string::String,
+    /// Whether the flow expects the page opened in a browser right away. The
+    /// server never opens one; the client does.
+    #[prost(bool, tag = "5")]
+    #[serde(
+        rename = "openBrowser",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub open_browser: bool,
+    /// For `PROVIDER_LOGIN_WAIT_ANSWER`: the form to answer.
+    #[prost(message, repeated, tag = "6")]
+    #[serde(rename = "fields", skip_serializing_if = "Vec::is_empty")]
+    pub fields: ::prost::alloc::vec::Vec<FormField>,
+}
+/// What a finished sign-in saved.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProviderLoginResult {
+    /// Account id under the provider.
+    #[prost(uint32, tag = "1")]
+    #[serde(rename = "account", skip_serializing_if = "crate::protojson::is_default")]
+    pub account: u32,
+    /// Endpoint the account uses.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "endpoint", skip_serializing_if = "String::is_empty")]
+    pub endpoint: ::prost::alloc::string::String,
+    /// Models the provider listed right after sign-in; empty when the list
+    /// could not be fetched yet.
+    #[prost(string, repeated, tag = "3")]
+    #[serde(rename = "models", skip_serializing_if = "Vec::is_empty")]
+    pub models: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// The provider after the live rebuild; unset when it could not be read.
+    #[prost(message, optional, tag = "4")]
+    #[serde(rename = "provider", skip_serializing_if = "Option::is_none")]
+    pub provider: ::core::option::Option<ProviderInfo>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProviderLogin {
+    /// Id for the other login calls.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "loginId", skip_serializing_if = "String::is_empty")]
+    pub login_id: ::prost::alloc::string::String,
+    /// Provider the account is saved under.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "providerId", skip_serializing_if = "String::is_empty")]
+    pub provider_id: ::prost::alloc::string::String,
+    /// Flow in use.
+    #[prost(string, tag = "3")]
+    #[serde(rename = "oauthType", skip_serializing_if = "String::is_empty")]
+    pub oauth_type: ::prost::alloc::string::String,
+    /// Where the sign-in is.
+    #[prost(enumeration = "ProviderLoginState", tag = "4")]
+    #[serde(
+        rename = "state",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::ProviderLoginState>::ser"
+    )]
+    pub state: i32,
+    /// Set while `state` is `PROVIDER_LOGIN_STATE_WAITING`.
+    #[prost(message, optional, tag = "5")]
+    #[serde(rename = "step", skip_serializing_if = "Option::is_none")]
+    pub step: ::core::option::Option<ProviderLoginStep>,
+    /// Set when `state` is `PROVIDER_LOGIN_STATE_FAILED`.
+    #[prost(string, tag = "6")]
+    #[serde(rename = "error", skip_serializing_if = "String::is_empty")]
+    pub error: ::prost::alloc::string::String,
+    /// Set when `state` is `PROVIDER_LOGIN_STATE_SUCCEEDED`.
+    #[prost(message, optional, tag = "7")]
+    #[serde(rename = "result", skip_serializing_if = "Option::is_none")]
+    pub result: ::core::option::Option<ProviderLoginResult>,
+    /// Grows with every change; pass it to `GetProviderLogin.after`.
+    #[prost(uint64, tag = "8")]
+    #[serde(
+        rename = "revision",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub revision: u64,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetProviderLoginRequest {
+    /// Sign-in id.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "loginId", skip_serializing_if = "String::is_empty")]
+    pub login_id: ::prost::alloc::string::String,
+    /// Wait for a revision newer than this one.
+    #[prost(uint64, tag = "2")]
+    #[serde(
+        rename = "after",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub after: u64,
+    /// Longest wait in milliseconds; 0 answers at once. Capped at 30000.
+    #[prost(uint64, tag = "3")]
+    #[serde(
+        rename = "waitMs",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::ser_str"
+    )]
+    pub wait_ms: u64,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AnswerProviderLoginRequest {
+    /// Sign-in id.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "loginId", skip_serializing_if = "String::is_empty")]
+    pub login_id: ::prost::alloc::string::String,
+    /// Values of the current step's fields, by key.
+    #[prost(map = "string, string", tag = "2")]
+    #[serde(
+        rename = "values",
+        skip_serializing_if = "::std::collections::HashMap::is_empty"
+    )]
+    pub values: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CancelProviderLoginRequest {
+    /// Sign-in id.
+    #[prost(string, tag = "1")]
+    #[serde(rename = "loginId", skip_serializing_if = "String::is_empty")]
+    pub login_id: ::prost::alloc::string::String,
+}
+/// How a provider of a type proves who is calling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ProviderTypeAuth {
+    /// Unset sentinel; never emitted by the server.
+    Unspecified = 0,
+    /// An API key, saved with `SetProviderAuth` or `UpsertProvider`.
+    ApiKey = 1,
+    /// No credential (a local server such as Ollama).
+    None = 2,
+    /// An interactive sign-in started with `StartProviderLogin`.
+    SignIn = 3,
+}
+impl ProviderTypeAuth {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "PROVIDER_TYPE_AUTH_UNSPECIFIED",
+            Self::ApiKey => "PROVIDER_TYPE_AUTH_API_KEY",
+            Self::None => "PROVIDER_TYPE_AUTH_NONE",
+            Self::SignIn => "PROVIDER_TYPE_AUTH_SIGN_IN",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PROVIDER_TYPE_AUTH_UNSPECIFIED" => Some(Self::Unspecified),
+            "PROVIDER_TYPE_AUTH_API_KEY" => Some(Self::ApiKey),
+            "PROVIDER_TYPE_AUTH_NONE" => Some(Self::None),
+            "PROVIDER_TYPE_AUTH_SIGN_IN" => Some(Self::SignIn),
+            _ => None,
+        }
+    }
+}
+/// What a form field holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum FormFieldKind {
+    /// Unset sentinel; never emitted by the server.
+    Unspecified = 0,
+    /// One line of text.
+    Text = 1,
+    /// A secret: shown masked and never echoed back by the server.
+    Secret = 2,
+    /// An `<http://`> or `<https://`> URL.
+    Url = 3,
+    /// One of `choices`.
+    Choice = 4,
+}
+impl FormFieldKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "FORM_FIELD_KIND_UNSPECIFIED",
+            Self::Text => "FORM_FIELD_KIND_TEXT",
+            Self::Secret => "FORM_FIELD_KIND_SECRET",
+            Self::Url => "FORM_FIELD_KIND_URL",
+            Self::Choice => "FORM_FIELD_KIND_CHOICE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "FORM_FIELD_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "FORM_FIELD_KIND_TEXT" => Some(Self::Text),
+            "FORM_FIELD_KIND_SECRET" => Some(Self::Secret),
+            "FORM_FIELD_KIND_URL" => Some(Self::Url),
+            "FORM_FIELD_KIND_CHOICE" => Some(Self::Choice),
+            _ => None,
+        }
+    }
+}
+/// Where a sign-in is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ProviderLoginState {
+    /// Unset sentinel; never emitted by the server.
+    Unspecified = 0,
+    /// The flow is working; nothing is asked of the person.
+    Working = 1,
+    /// `step` says what the person must do.
+    Waiting = 2,
+    /// Signed in; `result` is set.
+    Succeeded = 3,
+    /// Stopped with `error`; nothing was saved.
+    Failed = 4,
+    /// Cancelled; nothing was saved.
+    Cancelled = 5,
+}
+impl ProviderLoginState {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "PROVIDER_LOGIN_STATE_UNSPECIFIED",
+            Self::Working => "PROVIDER_LOGIN_STATE_WORKING",
+            Self::Waiting => "PROVIDER_LOGIN_STATE_WAITING",
+            Self::Succeeded => "PROVIDER_LOGIN_STATE_SUCCEEDED",
+            Self::Failed => "PROVIDER_LOGIN_STATE_FAILED",
+            Self::Cancelled => "PROVIDER_LOGIN_STATE_CANCELLED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PROVIDER_LOGIN_STATE_UNSPECIFIED" => Some(Self::Unspecified),
+            "PROVIDER_LOGIN_STATE_WORKING" => Some(Self::Working),
+            "PROVIDER_LOGIN_STATE_WAITING" => Some(Self::Waiting),
+            "PROVIDER_LOGIN_STATE_SUCCEEDED" => Some(Self::Succeeded),
+            "PROVIDER_LOGIN_STATE_FAILED" => Some(Self::Failed),
+            "PROVIDER_LOGIN_STATE_CANCELLED" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+/// How the flow waits once the person has the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ProviderLoginWait {
+    /// Unset sentinel; never emitted by the server.
+    Unspecified = 0,
+    /// The browser returns to hya's loopback listener by itself.
+    Callback = 1,
+    /// hya polls the provider until the person approves (device code).
+    Poll = 2,
+    /// The person answers `fields` with `AnswerProviderLogin`.
+    Answer = 3,
+}
+impl ProviderLoginWait {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "PROVIDER_LOGIN_WAIT_UNSPECIFIED",
+            Self::Callback => "PROVIDER_LOGIN_WAIT_CALLBACK",
+            Self::Poll => "PROVIDER_LOGIN_WAIT_POLL",
+            Self::Answer => "PROVIDER_LOGIN_WAIT_ANSWER",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PROVIDER_LOGIN_WAIT_UNSPECIFIED" => Some(Self::Unspecified),
+            "PROVIDER_LOGIN_WAIT_CALLBACK" => Some(Self::Callback),
+            "PROVIDER_LOGIN_WAIT_POLL" => Some(Self::Poll),
+            "PROVIDER_LOGIN_WAIT_ANSWER" => Some(Self::Answer),
+            _ => None,
+        }
+    }
+}
 /// Generated client implementations.
 #[cfg(feature = "client")]
 pub mod auth_client {
@@ -2644,6 +3534,138 @@ pub mod auth_client {
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(GrpcMethod::new("hya.v2.Auth", "RemoveProviderAuth"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Kinds of provider a person can add: hya's presets, a custom endpoint
+        /// for each registered protocol, and each sign-in flow the enabled bundles
+        /// register. Each type carries the form a settings UI shows for it.
+        ///
+        /// hya.http: GET /v2/auth/provider-types
+        pub async fn list_provider_types(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ListProviderTypesRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ListProviderTypesResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Auth/ListProviderTypes",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Auth", "ListProviderTypes"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Start an interactive sign-in (OAuth or device code) with one of the
+        /// flows in `ListProviderTypes`. The server runs the flow, including its
+        /// loopback listener, and reports each step that needs the person through
+        /// `GetProviderLogin`. On success the account is saved, a missing provider
+        /// entry is created in `models.toml`, and the provider is rebuilt live.
+        ///
+        /// hya.http: POST /v2/auth/logins
+        pub async fn start_provider_login(
+            &mut self,
+            request: impl tonic::IntoRequest<super::StartProviderLoginRequest>,
+        ) -> std::result::Result<tonic::Response<super::ProviderLogin>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Auth/StartProviderLogin",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Auth", "StartProviderLogin"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// A sign-in's state. With `wait_ms`, waits up to that long for a revision
+        /// newer than `after` (long poll).
+        ///
+        /// hya.http: GET /v2/auth/logins/{login_id}
+        pub async fn get_provider_login(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetProviderLoginRequest>,
+        ) -> std::result::Result<tonic::Response<super::ProviderLogin>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Auth/GetProviderLogin",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Auth", "GetProviderLogin"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Answer the current step's form, such as a pasted `code#state` or
+        /// callback URL.
+        ///
+        /// hya.http: POST /v2/auth/logins/{login_id}/answer
+        pub async fn answer_provider_login(
+            &mut self,
+            request: impl tonic::IntoRequest<super::AnswerProviderLoginRequest>,
+        ) -> std::result::Result<tonic::Response<super::ProviderLogin>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Auth/AnswerProviderLogin",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Auth", "AnswerProviderLogin"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Stop a sign-in before it starts saving. Once saving begins, return the
+        /// current state and let the sign-in finish. CANCELLED means nothing was saved.
+        ///
+        /// hya.http: POST /v2/auth/logins/{login_id}/cancel
+        pub async fn cancel_provider_login(
+            &mut self,
+            request: impl tonic::IntoRequest<super::CancelProviderLoginRequest>,
+        ) -> std::result::Result<tonic::Response<super::ProviderLogin>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Auth/CancelProviderLogin",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Auth", "CancelProviderLogin"));
             self.inner.unary(req, path, codec).await
         }
     }
@@ -10669,6 +11691,300 @@ pub mod relay_control_client {
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(GrpcMethod::new("hya.v2.RelayControl", "RotateRelayKey"));
+            self.inner.unary(req, path, codec).await
+        }
+    }
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct GetSettingsRequest {}
+/// One user configuration file as stored.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SettingsFileState {
+    /// Which file this is.
+    #[prost(enumeration = "SettingsFile", tag = "1")]
+    #[serde(
+        rename = "file",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::SettingsFile>::ser"
+    )]
+    pub file: i32,
+    /// Absolute path of the file on the backend machine.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "path", skip_serializing_if = "String::is_empty")]
+    pub path: ::prost::alloc::string::String,
+    /// Whether the file exists. A missing file reads as its defaults.
+    #[prost(bool, tag = "3")]
+    #[serde(rename = "exists", skip_serializing_if = "crate::protojson::is_default")]
+    pub exists: bool,
+    /// The file's own keys as a JSON object (no defaults, no other layers).
+    /// Secret values (API keys, tokens, passwords, environment and header
+    /// values) read as `"<redacted>"`; `{env:VAR}` references are shown.
+    #[prost(message, optional, tag = "4")]
+    #[serde(rename = "values", skip_serializing_if = "Option::is_none")]
+    pub values: ::core::option::Option<crate::protobuf::Struct>,
+    /// Why the file cannot be read or is invalid; `values` is then empty.
+    #[prost(string, tag = "5")]
+    #[serde(rename = "error", skip_serializing_if = "String::is_empty")]
+    pub error: ::prost::alloc::string::String,
+}
+/// A `config.toml` key whose effective value comes from a layer above the
+/// user's base file, so editing the base file does not change it.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SettingsOverride {
+    /// Key path, e.g. `\["context", "compact_max_context"\]`.
+    #[prost(string, repeated, tag = "1")]
+    #[serde(rename = "path", skip_serializing_if = "Vec::is_empty")]
+    pub path: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// The layer that sets it: `profile:<name>`, `env:<VAR>` or `cli:<flag>`.
+    #[prost(string, tag = "2")]
+    #[serde(rename = "source", skip_serializing_if = "String::is_empty")]
+    pub source: ::prost::alloc::string::String,
+    /// The effective value from that layer (secrets redacted as in `values`).
+    #[prost(message, optional, tag = "3")]
+    #[serde(rename = "value", skip_serializing_if = "Option::is_none")]
+    pub value: ::core::option::Option<crate::protobuf::Value>,
+}
+/// The user configuration files and how they apply to this process.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SettingsState {
+    /// `config.toml`.
+    #[prost(message, optional, tag = "1")]
+    #[serde(rename = "config", skip_serializing_if = "Option::is_none")]
+    pub config: ::core::option::Option<SettingsFileState>,
+    /// `permissions.toml`.
+    #[prost(message, optional, tag = "2")]
+    #[serde(rename = "permissions", skip_serializing_if = "Option::is_none")]
+    pub permissions: ::core::option::Option<SettingsFileState>,
+    /// `config.toml` keys a profile, environment variable or command-line flag
+    /// overrides for this process.
+    #[prost(message, repeated, tag = "3")]
+    #[serde(rename = "overrides", skip_serializing_if = "Vec::is_empty")]
+    pub overrides: ::prost::alloc::vec::Vec<SettingsOverride>,
+    /// The active configuration profile.
+    #[prost(string, tag = "4")]
+    #[serde(rename = "profile", skip_serializing_if = "String::is_empty")]
+    pub profile: ::prost::alloc::string::String,
+    /// A config edit since startup may require a restart for full effect.
+    /// The daemon can reload default_agent, reasoning, context.compact_max_context
+    /// and bundles.session_idle_secs directly. Permissions edits apply live.
+    #[prost(bool, tag = "5")]
+    #[serde(
+        rename = "restartRequired",
+        skip_serializing_if = "crate::protojson::is_default"
+    )]
+    pub restart_required: bool,
+}
+/// One key to set or remove.
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SettingsEdit {
+    /// Key path from the file's root, e.g. `\["context", "token_accounting"\]`
+    /// or `\["mcp", "docs"\]`. Must not be empty or name `schema_version`.
+    #[prost(string, repeated, tag = "1")]
+    #[serde(rename = "path", skip_serializing_if = "Vec::is_empty")]
+    pub path: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// New value. A JSON object becomes a TOML table; numbers without a
+    /// fraction become integers. Absent or `null` removes the key. A value
+    /// must not contain `"<redacted>"`.
+    #[prost(message, optional, tag = "2")]
+    #[serde(rename = "value", skip_serializing_if = "Option::is_none")]
+    pub value: ::core::option::Option<crate::protobuf::Value>,
+}
+#[derive(serde::Serialize)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UpdateSettingsRequest {
+    /// The file to edit.
+    #[prost(enumeration = "SettingsFile", tag = "1")]
+    #[serde(
+        rename = "file",
+        skip_serializing_if = "crate::protojson::is_default",
+        serialize_with = "crate::protojson::EnumField::<crate::v2::SettingsFile>::ser"
+    )]
+    pub file: i32,
+    /// Edits, applied in order.
+    #[prost(message, repeated, tag = "2")]
+    #[serde(rename = "edits", skip_serializing_if = "Vec::is_empty")]
+    pub edits: ::prost::alloc::vec::Vec<SettingsEdit>,
+}
+/// One of the user configuration files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum SettingsFile {
+    /// Unset sentinel; rejected by `UpdateSettings`.
+    Unspecified = 0,
+    /// `config.toml`: core backend configuration.
+    Config = 1,
+    /// `permissions.toml`: permission rules, presets and Project trust.
+    Permissions = 2,
+}
+impl SettingsFile {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "SETTINGS_FILE_UNSPECIFIED",
+            Self::Config => "SETTINGS_FILE_CONFIG",
+            Self::Permissions => "SETTINGS_FILE_PERMISSIONS",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "SETTINGS_FILE_UNSPECIFIED" => Some(Self::Unspecified),
+            "SETTINGS_FILE_CONFIG" => Some(Self::Config),
+            "SETTINGS_FILE_PERMISSIONS" => Some(Self::Permissions),
+            _ => None,
+        }
+    }
+}
+/// Generated client implementations.
+#[cfg(feature = "client")]
+pub mod settings_client {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    use tonic::codegen::http::Uri;
+    /// User configuration files: read them, and edit them key by key.
+    #[derive(Debug, Clone)]
+    pub struct SettingsClient<T> {
+        inner: tonic::client::Grpc<T>,
+    }
+    impl SettingsClient<tonic::transport::Channel> {
+        /// Attempt to create a new client by connecting to a given endpoint.
+        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
+        where
+            D: TryInto<tonic::transport::Endpoint>,
+            D::Error: Into<StdError>,
+        {
+            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
+            Ok(Self::new(conn))
+        }
+    }
+    impl<T> SettingsClient<T>
+    where
+        T: tonic::client::GrpcService<tonic::body::Body>,
+        T::Error: Into<StdError>,
+        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
+        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
+    {
+        pub fn new(inner: T) -> Self {
+            let inner = tonic::client::Grpc::new(inner);
+            Self { inner }
+        }
+        pub fn with_origin(inner: T, origin: Uri) -> Self {
+            let inner = tonic::client::Grpc::with_origin(inner, origin);
+            Self { inner }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> SettingsClient<InterceptedService<T, F>>
+        where
+            F: tonic::service::Interceptor,
+            T::ResponseBody: Default,
+            T: tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+                Response = http::Response<
+                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
+                >,
+            >,
+            <T as tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
+        {
+            SettingsClient::new(InterceptedService::new(inner, interceptor))
+        }
+        /// Compress requests with the given encoding.
+        ///
+        /// This requires the server to support it otherwise it might respond with an
+        /// error.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.send_compressed(encoding);
+            self
+        }
+        /// Enable decompressing responses.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.accept_compressed(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_decoding_message_size(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_encoding_message_size(limit);
+            self
+        }
+        /// The user's `config.toml` and `permissions.toml`, with the keys a higher
+        /// layer (profile, environment, command line) overrides.
+        ///
+        /// hya.http: GET /v2/settings
+        pub async fn get_settings(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetSettingsRequest>,
+        ) -> std::result::Result<tonic::Response<super::SettingsState>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Settings/GetSettings",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Settings", "GetSettings"));
+            self.inner.unary(req, path, codec).await
+        }
+        /// Set or remove keys in one user file and return the new state. All edits
+        /// apply together or not at all: an edit that leaves the file invalid
+        /// fails the call and changes nothing.
+        ///
+        /// hya.http: PATCH /v2/settings
+        pub async fn update_settings(
+            &mut self,
+            request: impl tonic::IntoRequest<super::UpdateSettingsRequest>,
+        ) -> std::result::Result<tonic::Response<super::SettingsState>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/hya.v2.Settings/UpdateSettings",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("hya.v2.Settings", "UpdateSettings"));
             self.inner.unary(req, path, codec).await
         }
     }

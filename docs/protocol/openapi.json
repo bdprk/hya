@@ -72,6 +72,61 @@
         "x-server-streaming": false
       }
     },
+    "/v2/auth/logins": {
+      "post": {
+        "operationId": "Auth.StartProviderLogin",
+        "summary": "Start an interactive sign-in (OAuth or device code) with one of the",
+        "tags": [
+          "Auth"
+        ],
+        "x-grpc-method": "hya.v2.Auth.StartProviderLogin",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/auth/logins/{login_id}": {
+      "get": {
+        "operationId": "Auth.GetProviderLogin",
+        "summary": "A sign-in's state. With `wait_ms`, waits up to that long for a revision",
+        "tags": [
+          "Auth"
+        ],
+        "x-grpc-method": "hya.v2.Auth.GetProviderLogin",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/auth/logins/{login_id}/answer": {
+      "post": {
+        "operationId": "Auth.AnswerProviderLogin",
+        "summary": "Answer the current step's form, such as a pasted `code#state` or",
+        "tags": [
+          "Auth"
+        ],
+        "x-grpc-method": "hya.v2.Auth.AnswerProviderLogin",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/auth/logins/{login_id}/cancel": {
+      "post": {
+        "operationId": "Auth.CancelProviderLogin",
+        "summary": "Stop a sign-in before it starts saving. Once saving begins, return the",
+        "tags": [
+          "Auth"
+        ],
+        "x-grpc-method": "hya.v2.Auth.CancelProviderLogin",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/auth/provider-types": {
+      "get": {
+        "operationId": "Auth.ListProviderTypes",
+        "summary": "Kinds of provider a person can add: hya's presets, a custom endpoint",
+        "tags": [
+          "Auth"
+        ],
+        "x-grpc-method": "hya.v2.Auth.ListProviderTypes",
+        "x-server-streaming": false
+      }
+    },
     "/v2/auth/{provider_id}": {
       "put": {
         "operationId": "Auth.SetProviderAuth",
@@ -111,6 +166,37 @@
           "BundleApi"
         ],
         "x-grpc-method": "hya.v2.BundleApi.ListBundleApis",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/bundle-registries": {
+      "get": {
+        "operationId": "Catalog.ListBundleRegistries",
+        "summary": "The bundle registries installs read from, in the order they are tried",
+        "tags": [
+          "Catalog"
+        ],
+        "x-grpc-method": "hya.v2.Catalog.ListBundleRegistries",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/bundle-registries/{name}": {
+      "put": {
+        "operationId": "Catalog.AddBundleRegistry",
+        "summary": "Add a bundle registry, or point an existing name at a new URL",
+        "tags": [
+          "Catalog"
+        ],
+        "x-grpc-method": "hya.v2.Catalog.AddBundleRegistry",
+        "x-server-streaming": false
+      },
+      "delete": {
+        "operationId": "Catalog.RemoveBundleRegistry",
+        "summary": "Remove a bundle registry (`hya bundle registry remove NAME`); removing",
+        "tags": [
+          "Catalog"
+        ],
+        "x-grpc-method": "hya.v2.Catalog.RemoveBundleRegistry",
         "x-server-streaming": false
       }
     },
@@ -188,6 +274,17 @@
         "x-server-streaming": false
       }
     },
+    "/v2/bundles:install-from-registry": {
+      "post": {
+        "operationId": "Catalog.InstallRegistryBundle",
+        "summary": "Install a bundle from a bundle registry into the user registry (what",
+        "tags": [
+          "Catalog"
+        ],
+        "x-grpc-method": "hya.v2.Catalog.InstallRegistryBundle",
+        "x-server-streaming": false
+      }
+    },
     "/v2/bundles:refresh": {
       "post": {
         "operationId": "Catalog.RefreshBundles",
@@ -218,6 +315,17 @@
           "Catalog"
         ],
         "x-grpc-method": "hya.v2.Catalog.UninstallBundle",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/bundles:update": {
+      "post": {
+        "operationId": "Catalog.UpdateBundles",
+        "summary": "Install or update a batch of bundles from the registries. Resolve",
+        "tags": [
+          "Catalog"
+        ],
+        "x-grpc-method": "hya.v2.Catalog.UpdateBundles",
         "x-server-streaming": false
       }
     },
@@ -654,6 +762,15 @@
         ],
         "x-grpc-method": "hya.v2.Catalog.UpsertProvider",
         "x-server-streaming": false
+      },
+      "delete": {
+        "operationId": "Catalog.RemoveProvider",
+        "summary": "Remove a provider from `models.toml` together with its saved",
+        "tags": [
+          "Catalog"
+        ],
+        "x-grpc-method": "hya.v2.Catalog.RemoveProvider",
+        "x-server-streaming": false
       }
     },
     "/v2/providers/{provider_id}/models": {
@@ -768,6 +885,17 @@
           "Pty"
         ],
         "x-grpc-method": "hya.v2.Pty.CreateConnectToken",
+        "x-server-streaming": false
+      }
+    },
+    "/v2/registry-bundles": {
+      "get": {
+        "operationId": "Catalog.SearchRegistryBundles",
+        "summary": "Bundles the registries offer (`hya bundle search`), read from each",
+        "tags": [
+          "Catalog"
+        ],
+        "x-grpc-method": "hya.v2.Catalog.SearchRegistryBundles",
         "x-server-streaming": false
       }
     },
@@ -1103,6 +1231,26 @@
         "x-server-streaming": false
       }
     },
+    "/v2/settings": {
+      "get": {
+        "operationId": "Settings.GetSettings",
+        "summary": "The user's `config.toml` and `permissions.toml`, with the keys a higher",
+        "tags": [
+          "Settings"
+        ],
+        "x-grpc-method": "hya.v2.Settings.GetSettings",
+        "x-server-streaming": false
+      },
+      "patch": {
+        "operationId": "Settings.UpdateSettings",
+        "summary": "Set or remove keys in one user file and return the new state. All edits",
+        "tags": [
+          "Settings"
+        ],
+        "x-grpc-method": "hya.v2.Settings.UpdateSettings",
+        "x-server-streaming": false
+      }
+    },
     "/v2/skills": {
       "get": {
         "operationId": "Catalog.ListSkills",
@@ -1220,7 +1368,7 @@
         "type": "object",
         "description": "",
         "properties": {
-          "agent_id": {
+          "agentId": {
             "type": "string"
           },
           "effort": {
@@ -1235,7 +1383,7 @@
         "type": "object",
         "description": "One agent's saved runtime effort choice (empty when cleared).",
         "properties": {
-          "agent_id": {
+          "agentId": {
             "type": "string"
           },
           "effort": {
@@ -1247,20 +1395,25 @@
         "type": "object",
         "description": "",
         "properties": {
-          "provider_id": {
+          "providerId": {
             "type": "string"
           },
-          "model_id": {
+          "modelId": {
             "type": "string"
           },
           "effort": {
             "type": "string"
           },
-          "updated_at": {
+          "updatedAt": {
             "type": "integer",
             "format": "int64"
           }
         }
+      },
+      "ListModelEffortPreferencesRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
       },
       "ListModelEffortPreferencesResponse": {
         "type": "object",
@@ -1278,10 +1431,10 @@
         "type": "object",
         "description": "",
         "properties": {
-          "provider_id": {
+          "providerId": {
             "type": "string"
           },
-          "model_id": {
+          "modelId": {
             "type": "string"
           },
           "effort": {
@@ -1293,10 +1446,10 @@
         "type": "object",
         "description": "A concrete provider/model selection.",
         "properties": {
-          "provider_id": {
+          "providerId": {
             "type": "string"
           },
-          "model_id": {
+          "modelId": {
             "type": "string"
           }
         }
@@ -1305,7 +1458,7 @@
         "type": "object",
         "description": "Effective model state for one catalog agent.",
         "properties": {
-          "agent_id": {
+          "agentId": {
             "type": "string"
           },
           "description": {
@@ -1326,7 +1479,7 @@
           "preference": {
             "$ref": "#/components/schemas/AgentModelSelection"
           },
-          "preference_available": {
+          "preferenceAvailable": {
             "type": "boolean"
           },
           "effective": {
@@ -1338,16 +1491,16 @@
           "configuration": {
             "$ref": "#/components/schemas/AgentModelSelection"
           },
-          "session_override": {
+          "sessionOverride": {
             "$ref": "#/components/schemas/AgentModelSelection"
           },
           "effort": {
             "type": "string"
           },
-          "effort_source": {
+          "effortSource": {
             "$ref": "#/components/schemas/AgentEffortSource"
           },
-          "configuration_path": {
+          "configurationPath": {
             "type": "string"
           }
         }
@@ -1386,7 +1539,7 @@
           "session": {
             "type": "string"
           },
-          "agent_id": {
+          "agentId": {
             "type": "string"
           },
           "preference": {
@@ -1404,7 +1557,7 @@
           "session": {
             "type": "string"
           },
-          "agent_id": {
+          "agentId": {
             "type": "string"
           },
           "model": {
@@ -1412,11 +1565,16 @@
           }
         }
       },
+      "ListProviderAuthRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
       "ListProviderAuthResponse": {
         "type": "object",
         "description": "",
         "properties": {
-          "provider_ids": {
+          "providerIds": {
             "type": "array",
             "items": {
               "type": "string"
@@ -1428,13 +1586,13 @@
         "type": "object",
         "description": "OAuth tokens captured from a completed provider flow.",
         "properties": {
-          "access_token": {
+          "accessToken": {
             "type": "string"
           },
-          "refresh_token": {
+          "refreshToken": {
             "type": "string"
           },
-          "expires_at": {
+          "expiresAt": {
             "type": "integer",
             "format": "int64"
           }
@@ -1447,10 +1605,10 @@
           "directory": {
             "type": "string"
           },
-          "provider_id": {
+          "providerId": {
             "type": "string"
           },
-          "api_key": {
+          "apiKey": {
             "type": "string"
           },
           "oauth": {
@@ -1480,7 +1638,7 @@
           "directory": {
             "type": "string"
           },
-          "provider_id": {
+          "providerId": {
             "type": "string"
           }
         }
@@ -1491,6 +1649,251 @@
         "properties": {
           "provider": {
             "$ref": "#/components/schemas/ProviderInfo"
+          }
+        }
+      },
+      "ListProviderTypesRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
+      "ListProviderTypesResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "types": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProviderType"
+            }
+          }
+        }
+      },
+      "ProviderType": {
+        "type": "object",
+        "description": "One kind of provider a person can add.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "auth": {
+            "$ref": "#/components/schemas/ProviderTypeAuth"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "suggestedProviderId": {
+            "type": "string"
+          },
+          "oauthType": {
+            "type": "string"
+          },
+          "supportsLoopback": {
+            "type": "boolean"
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FormField"
+            }
+          },
+          "bundleId": {
+            "type": "string"
+          },
+          "requiresLoopback": {
+            "type": "boolean"
+          }
+        }
+      },
+      "FormField": {
+        "type": "object",
+        "description": "One field of a form a server or bundle asks a client to show.",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "help": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/FormFieldKind"
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "defaultValue": {
+            "type": "string"
+          },
+          "placeholder": {
+            "type": "string"
+          },
+          "choices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "StartProviderLoginRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "providerId": {
+            "type": "string"
+          },
+          "oauthType": {
+            "type": "string"
+          },
+          "local": {
+            "type": "boolean"
+          },
+          "label": {
+            "type": "string"
+          },
+          "newAccount": {
+            "type": "boolean"
+          },
+          "account": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "baseUrl": {
+            "type": "string"
+          },
+          "proxy": {
+            "type": "string"
+          }
+        }
+      },
+      "ProviderLoginStep": {
+        "type": "object",
+        "description": "One step that needs the person.",
+        "properties": {
+          "url": {
+            "type": "string"
+          },
+          "verificationCode": {
+            "type": "string"
+          },
+          "wait": {
+            "$ref": "#/components/schemas/ProviderLoginWait"
+          },
+          "message": {
+            "type": "string"
+          },
+          "openBrowser": {
+            "type": "boolean"
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FormField"
+            }
+          }
+        }
+      },
+      "ProviderLoginResult": {
+        "type": "object",
+        "description": "What a finished sign-in saved.",
+        "properties": {
+          "account": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "provider": {
+            "$ref": "#/components/schemas/ProviderInfo"
+          }
+        }
+      },
+      "ProviderLogin": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "loginId": {
+            "type": "string"
+          },
+          "providerId": {
+            "type": "string"
+          },
+          "oauthType": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ProviderLoginState"
+          },
+          "step": {
+            "$ref": "#/components/schemas/ProviderLoginStep"
+          },
+          "error": {
+            "type": "string"
+          },
+          "result": {
+            "$ref": "#/components/schemas/ProviderLoginResult"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "GetProviderLoginRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "loginId": {
+            "type": "string"
+          },
+          "after": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "waitMs": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "AnswerProviderLoginRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "loginId": {
+            "type": "string"
+          },
+          "values": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "x-map-key": "string"
+          }
+        }
+      },
+      "CancelProviderLoginRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "loginId": {
+            "type": "string"
           }
         }
       },
@@ -1528,12 +1931,8 @@
           "description": {
             "type": "string"
           },
-          "request_schema": {
-            "$ref": "#/components/schemas/google.protobuf.Value"
-          },
-          "response_schema": {
-            "$ref": "#/components/schemas/google.protobuf.Value"
-          }
+          "requestSchema": {},
+          "responseSchema": {}
         }
       },
       "ListBundleApisResponse": {
@@ -1564,13 +1963,15 @@
           "path": {
             "type": "string"
           },
-          "string> query": {
-            "$ref": "#/components/schemas/map<string,"
+          "query": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "x-map-key": "string"
           },
-          "body": {
-            "$ref": "#/components/schemas/google.protobuf.Value"
-          },
-          "body_json": {
+          "body": {},
+          "bodyJson": {
             "type": "string",
             "contentEncoding": "base64"
           }
@@ -1589,13 +1990,15 @@
           "path": {
             "type": "string"
           },
-          "string> query": {
-            "$ref": "#/components/schemas/map<string,"
+          "query": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "x-map-key": "string"
           },
-          "body": {
-            "$ref": "#/components/schemas/google.protobuf.Value"
-          },
-          "body_json": {
+          "body": {},
+          "bodyJson": {
             "type": "string",
             "contentEncoding": "base64"
           }
@@ -1615,13 +2018,11 @@
             "type": "integer",
             "format": "int64"
           },
-          "content_type": {
+          "contentType": {
             "type": "string"
           },
-          "body": {
-            "$ref": "#/components/schemas/google.protobuf.Value"
-          },
-          "body_json": {
+          "body": {},
+          "bodyJson": {
             "type": "string",
             "contentEncoding": "base64"
           }
@@ -1631,10 +2032,10 @@
         "type": "object",
         "description": "Provider/model identity pair. `model_id` is provider-local.",
         "properties": {
-          "provider_id": {
+          "providerId": {
             "type": "string"
           },
-          "model_id": {
+          "modelId": {
             "type": "string"
           },
           "variant": {
@@ -1697,7 +2098,7 @@
           "directory": {
             "type": "string"
           },
-          "provider_id": {
+          "providerId": {
             "type": "string"
           },
           "page": {
@@ -1712,13 +2113,13 @@
           "id": {
             "type": "string"
           },
-          "provider_id": {
+          "providerId": {
             "type": "string"
           },
-          "model_id": {
+          "modelId": {
             "type": "string"
           },
-          "display_name": {
+          "displayName": {
             "type": "string"
           },
           "reasoning": {
@@ -1727,27 +2128,27 @@
           "auth": {
             "$ref": "#/components/schemas/AuthStatus"
           },
-          "context_limit": {
+          "contextLimit": {
             "type": "integer",
             "format": "int64"
           },
-          "output_limit": {
+          "outputLimit": {
             "type": "integer",
             "format": "int64"
           },
           "source": {
             "type": "string"
           },
-          "image_input": {
+          "imageInput": {
             "type": "boolean"
           },
-          "reasoning_variants": {
+          "reasoningVariants": {
             "type": "array",
             "items": {
               "type": "string"
             }
           },
-          "reasoning_default": {
+          "reasoningDefault": {
             "type": "string"
           }
         }
@@ -1801,15 +2202,18 @@
           "kind": {
             "type": "string"
           },
-          "base_url": {
+          "baseUrl": {
             "type": "string"
           },
-          "key_source": {
+          "keySource": {
             "type": "string"
           },
-          "model_count": {
+          "modelCount": {
             "type": "integer",
             "format": "int64"
+          },
+          "proxy": {
+            "type": "string"
           }
         }
       },
@@ -1844,7 +2248,7 @@
           "description": {
             "type": "string"
           },
-          "supports_oauth": {
+          "supportsOauth": {
             "type": "boolean"
           }
         }
@@ -1856,7 +2260,7 @@
           "directory": {
             "type": "string"
           },
-          "provider_id": {
+          "providerId": {
             "type": "string"
           }
         }
@@ -1874,10 +2278,10 @@
               "$ref": "#/components/schemas/ModelSummary"
             }
           },
-          "supports_api_key": {
+          "supportsApiKey": {
             "type": "boolean"
           },
-          "supports_oauth": {
+          "supportsOauth": {
             "type": "boolean"
           }
         }
@@ -1889,16 +2293,19 @@
           "directory": {
             "type": "string"
           },
-          "provider_id": {
+          "providerId": {
             "type": "string"
           },
           "kind": {
             "type": "string"
           },
-          "base_url": {
+          "baseUrl": {
             "type": "string"
           },
-          "api_key": {
+          "apiKey": {
+            "type": "string"
+          },
+          "proxy": {
             "type": "string"
           }
         }
@@ -1910,7 +2317,7 @@
           "directory": {
             "type": "string"
           },
-          "provider_id": {
+          "providerId": {
             "type": "string"
           }
         }
@@ -1950,7 +2357,7 @@
           "scope": {
             "type": "string"
           },
-          "session_idle_secs": {
+          "sessionIdleSecs": {
             "type": "integer",
             "format": "int64"
           }
@@ -1966,7 +2373,7 @@
           "version": {
             "type": "string"
           },
-          "prepared_digest": {
+          "preparedDigest": {
             "type": "string"
           },
           "scope": {
@@ -1978,7 +2385,7 @@
         "type": "object",
         "description": "",
         "properties": {
-          "bundle_id": {
+          "bundleId": {
             "type": "string"
           },
           "message": {
@@ -2041,7 +2448,7 @@
           "description": {
             "type": "string"
           },
-          "prepared_digest": {
+          "preparedDigest": {
             "type": "string"
           },
           "error": {
@@ -2074,13 +2481,13 @@
               "type": "string"
             }
           },
-          "mcp_servers": {
+          "mcpServers": {
             "type": "array",
             "items": {
               "type": "string"
             }
           },
-          "permission_modes": {
+          "permissionModes": {
             "type": "array",
             "items": {
               "type": "string"
@@ -2099,7 +2506,7 @@
           "tui": {
             "type": "boolean"
           },
-          "tui_permissions": {
+          "tuiPermissions": {
             "type": "array",
             "items": {
               "type": "string"
@@ -2132,7 +2539,7 @@
           "directory": {
             "type": "string"
           },
-          "bundle_id": {
+          "bundleId": {
             "type": "string"
           },
           "project": {
@@ -2147,7 +2554,7 @@
           "directory": {
             "type": "string"
           },
-          "bundle_id": {
+          "bundleId": {
             "type": "string"
           },
           "enabled": {
@@ -2159,11 +2566,214 @@
         "type": "object",
         "description": "The bundle a management call changed and the refresh that followed.",
         "properties": {
-          "bundle_id": {
+          "bundleId": {
             "type": "string"
           },
           "refresh": {
             "$ref": "#/components/schemas/RefreshBundlesResponse"
+          }
+        }
+      },
+      "InstallRegistryBundleRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "directory": {
+            "type": "string"
+          },
+          "bundle": {
+            "type": "string"
+          },
+          "registry": {
+            "type": "string"
+          },
+          "overwrite": {
+            "type": "boolean"
+          }
+        }
+      },
+      "UpdateBundlesRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "directory": {
+            "type": "string"
+          },
+          "bundles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "registry": {
+            "type": "string"
+          }
+        }
+      },
+      "BundlesUpdate": {
+        "type": "object",
+        "description": "The bundles an update installed and the one refresh that followed.",
+        "properties": {
+          "bundleIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "refresh": {
+            "$ref": "#/components/schemas/RefreshBundlesResponse"
+          }
+        }
+      },
+      "ListBundleRegistriesRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
+      "ListBundleRegistriesResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "registries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BundleRegistryInfo"
+            }
+          }
+        }
+      },
+      "BundleRegistryInfo": {
+        "type": "object",
+        "description": "One bundle registry.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "official": {
+            "type": "boolean"
+          }
+        }
+      },
+      "AddBundleRegistryRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        }
+      },
+      "RemoveBundleRegistryRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "RemoveBundleRegistryResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "registries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BundleRegistryInfo"
+            }
+          }
+        }
+      },
+      "SearchRegistryBundlesRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "registry": {
+            "type": "string"
+          }
+        }
+      },
+      "SearchRegistryBundlesResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "bundles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RegistryBundle"
+            }
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BundleRegistryError"
+            }
+          }
+        }
+      },
+      "RegistryBundle": {
+        "type": "object",
+        "description": "One bundle a registry offers, from its index.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "latestVersion": {
+            "type": "string"
+          },
+          "runtimeKind": {
+            "type": "string"
+          },
+          "trustTier": {
+            "type": "string"
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "supportedTargets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "registry": {
+            "type": "string"
+          },
+          "installedVersion": {
+            "type": "string"
+          }
+        }
+      },
+      "BundleRegistryError": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "registry": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
           }
         }
       },
@@ -2174,20 +2784,20 @@
           "directory": {
             "type": "string"
           },
-          "provider_id": {
+          "providerId": {
             "type": "string"
           },
-          "model_id": {
+          "modelId": {
             "type": "string"
           },
-          "display_name": {
+          "displayName": {
             "type": "string"
           },
-          "context_limit": {
+          "contextLimit": {
             "type": "integer",
             "format": "int64"
           },
-          "output_limit": {
+          "outputLimit": {
             "type": "integer",
             "format": "int64"
           },
@@ -2203,10 +2813,10 @@
           "directory": {
             "type": "string"
           },
-          "provider_id": {
+          "providerId": {
             "type": "string"
           },
-          "model_id": {
+          "modelId": {
             "type": "string"
           }
         }
@@ -2221,10 +2831,10 @@
           "result": {
             "type": "string"
           },
-          "error_message": {
+          "errorMessage": {
             "type": "string"
           },
-          "model_count": {
+          "modelCount": {
             "type": "integer",
             "format": "int64"
           }
@@ -2249,10 +2859,10 @@
           "directory": {
             "type": "string"
           },
-          "provider_id": {
+          "providerId": {
             "type": "string"
           },
-          "model_id": {
+          "modelId": {
             "type": "string"
           }
         }
@@ -2267,16 +2877,16 @@
           "text": {
             "type": "string"
           },
-          "finish_reason": {
+          "finishReason": {
             "type": "string"
           },
-          "error_code": {
+          "errorCode": {
             "type": "string"
           },
-          "error_message": {
+          "errorMessage": {
             "type": "string"
           },
-          "latency_ms": {
+          "latencyMs": {
             "type": "integer",
             "format": "int64"
           }
@@ -2307,7 +2917,7 @@
           "description": {
             "type": "string"
           },
-          "argument_hint": {
+          "argumentHint": {
             "type": "string"
           },
           "hints": {
@@ -2406,10 +3016,10 @@
           "location": {
             "type": "string"
           },
-          "disable_model_invocation": {
+          "disableModelInvocation": {
             "type": "boolean"
           },
-          "bundle_id": {
+          "bundleId": {
             "type": "string"
           }
         }
@@ -2541,16 +3151,16 @@
         "type": "object",
         "description": "",
         "properties": {
-          "bundle_id": {
+          "bundleId": {
             "type": "string"
           },
-          "bundle_version": {
+          "bundleVersion": {
             "type": "string"
           },
-          "prepared_digest": {
+          "preparedDigest": {
             "type": "string"
           },
-          "api_version": {
+          "apiVersion": {
             "type": "integer",
             "format": "int64"
           },
@@ -2572,7 +3182,7 @@
               "$ref": "#/components/schemas/TuiExtensionFile"
             }
           },
-          "first_party": {
+          "firstParty": {
             "type": "boolean"
           },
           "cached": {
@@ -2611,6 +3221,30 @@
           }
         }
       },
+      "RemoveProviderRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "providerId": {
+            "type": "string"
+          }
+        }
+      },
+      "RemoveProviderResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "removed": {
+            "type": "boolean"
+          },
+          "references": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "Error": {
         "type": "object",
         "description": "Stable, machine-readable HTTP error payload.  HTTP bindings render this payload inside an enclosing {\"error\": ...} object. gRPC returns the corresponding canonical status and human-readable message.",
@@ -2640,10 +3274,10 @@
         "type": "object",
         "description": "Pagination outcome attached to every paginated response.",
         "properties": {
-          "next_cursor": {
+          "nextCursor": {
             "type": "string"
           },
-          "has_more": {
+          "hasMore": {
             "type": "boolean"
           }
         }
@@ -2655,7 +3289,7 @@
           "session": {
             "type": "string"
           },
-          "since_seq": {
+          "sinceSeq": {
             "type": "integer",
             "format": "int64"
           },
@@ -2663,7 +3297,7 @@
             "type": "integer",
             "format": "int64"
           },
-          "include_raw": {
+          "includeRaw": {
             "type": "boolean"
           }
         }
@@ -2681,11 +3315,11 @@
               "$ref": "#/components/schemas/StreamEvent"
             }
           },
-          "next_seq": {
+          "nextSeq": {
             "type": "integer",
             "format": "int64"
           },
-          "raw_envelopes": {
+          "rawEnvelopes": {
             "type": "array",
             "items": {
               "type": "string"
@@ -2700,11 +3334,11 @@
           "session": {
             "type": "string"
           },
-          "since_seq": {
+          "sinceSeq": {
             "type": "integer",
             "format": "int64"
           },
-          "include_descendants": {
+          "includeDescendants": {
             "type": "boolean"
           }
         }
@@ -2716,11 +3350,11 @@
           "directory": {
             "type": "string"
           },
-          "since_seq": {
+          "sinceSeq": {
             "type": "integer",
             "format": "int64"
           },
-          "interactions_only": {
+          "interactionsOnly": {
             "type": "boolean"
           }
         }
@@ -2741,7 +3375,7 @@
         "type": "object",
         "description": "Typed lag signal replacing the legacy SSE `resync` event name.",
         "properties": {
-          "last_seq": {
+          "lastSeq": {
             "type": "integer",
             "format": "int64"
           }
@@ -2758,104 +3392,109 @@
           "session": {
             "type": "string"
           },
-          "time_recorded": {
+          "timeRecorded": {
             "type": "string",
             "format": "date-time"
           },
-          "session_started": {
+          "sessionStarted": {
             "$ref": "#/components/schemas/SessionStarted"
           },
-          "session_updated": {
+          "sessionUpdated": {
             "$ref": "#/components/schemas/SessionUpdated"
           },
-          "message_started": {
+          "messageStarted": {
             "$ref": "#/components/schemas/MessageStarted"
           },
-          "message_finished": {
+          "messageFinished": {
             "$ref": "#/components/schemas/MessageFinished"
           },
-          "part_started": {
+          "partStarted": {
             "$ref": "#/components/schemas/PartStarted"
           },
-          "part_appended": {
+          "partAppended": {
             "$ref": "#/components/schemas/PartAppended"
           },
-          "part_completed": {
+          "partCompleted": {
             "$ref": "#/components/schemas/PartCompleted"
           },
-          "tool_state_changed": {
+          "toolStateChanged": {
             "$ref": "#/components/schemas/ToolStateChanged"
           },
-          "permission_requested": {
+          "permissionRequested": {
             "$ref": "#/components/schemas/PermissionRequested"
           },
-          "question_requested": {
+          "questionRequested": {
             "$ref": "#/components/schemas/QuestionRequested"
           },
-          "interaction_resolved": {
+          "interactionResolved": {
             "$ref": "#/components/schemas/InteractionResolved"
           },
-          "todo_updated": {
+          "todoUpdated": {
             "$ref": "#/components/schemas/TodoUpdated"
           },
-          "extension_event": {
+          "extensionEvent": {
             "$ref": "#/components/schemas/ExtensionEvent"
           },
-          "tokens_recorded": {
+          "tokensRecorded": {
             "$ref": "#/components/schemas/TokensRecorded"
           },
-          "compaction_applied": {
+          "compactionApplied": {
             "$ref": "#/components/schemas/CompactionApplied"
           },
-          "session_deleted": {
+          "sessionDeleted": {
             "$ref": "#/components/schemas/SessionDeleted"
           },
-          "part_replaced": {
+          "partReplaced": {
             "$ref": "#/components/schemas/PartReplaced"
           },
-          "error_reported": {
+          "errorReported": {
             "$ref": "#/components/schemas/ErrorReported"
           },
-          "session_reverted": {
+          "sessionReverted": {
             "$ref": "#/components/schemas/SessionReverted"
           },
-          "parts_added": {
+          "partsAdded": {
             "$ref": "#/components/schemas/PartsAdded"
           },
-          "catalog_updated": {
+          "catalogUpdated": {
             "$ref": "#/components/schemas/CatalogUpdated"
           },
-          "server_stopping": {
+          "serverStopping": {
             "$ref": "#/components/schemas/ServerStopping"
           },
-          "projects_updated": {
+          "projectsUpdated": {
             "$ref": "#/components/schemas/ProjectsUpdated"
           },
-          "part_deleted": {
+          "partDeleted": {
             "$ref": "#/components/schemas/PartDeleted"
           },
-          "session_grant_changed": {
+          "sessionGrantChanged": {
             "$ref": "#/components/schemas/SessionGrantChanged"
           },
-          "job_updated": {
+          "jobUpdated": {
             "$ref": "#/components/schemas/JobUpdated"
           },
-          "compaction_progress": {
+          "compactionProgress": {
             "$ref": "#/components/schemas/CompactionProgress"
           },
-          "session_cost_changed": {
+          "sessionCostChanged": {
             "$ref": "#/components/schemas/SessionCostChanged"
           },
-          "server_generation_available": {
+          "serverGenerationAvailable": {
             "$ref": "#/components/schemas/ServerGenerationAvailable"
           },
-          "session_generation_changed": {
+          "sessionGenerationChanged": {
             "$ref": "#/components/schemas/SessionGenerationChanged"
           },
-          "update_progress": {
+          "updateProgress": {
             "$ref": "#/components/schemas/UpdateProgress"
           }
         }
+      },
+      "SessionCostChanged": {
+        "type": "object",
+        "description": "",
+        "properties": {}
       },
       "JobUpdated": {
         "type": "object",
@@ -2870,7 +3509,7 @@
         "type": "object",
         "description": "Bundle-owned extension event emitted on a session stream.",
         "properties": {
-          "session_id": {
+          "sessionId": {
             "type": "string"
           },
           "bundle": {
@@ -2879,23 +3518,21 @@
           "kind": {
             "type": "string"
           },
-          "payload": {
-            "$ref": "#/components/schemas/google.protobuf.Value"
-          }
+          "payload": {}
         }
       },
       "CatalogUpdated": {
         "type": "object",
         "description": "A catalog changed.",
         "properties": {
-          "project_id": {
+          "projectId": {
             "type": "string"
           },
           "generation": {
             "type": "integer",
             "format": "int64"
           },
-          "bundles_changed": {
+          "bundlesChanged": {
             "type": "boolean"
           }
         }
@@ -2904,7 +3541,7 @@
         "type": "object",
         "description": "A newer Tier 2 server binary generation (or TUI build) is live.",
         "properties": {
-          "instance_id": {
+          "instanceId": {
             "type": "string"
           },
           "version": {
@@ -2913,16 +3550,16 @@
           "url": {
             "type": "string"
           },
-          "drain_url": {
+          "drainUrl": {
             "type": "string"
           },
-          "tui_build_id": {
+          "tuiBuildId": {
             "type": "string"
           },
-          "current_process_draining": {
+          "currentProcessDraining": {
             "type": "boolean"
           },
-          "tui_web_build_id": {
+          "tuiWebBuildId": {
             "type": "string"
           }
         }
@@ -2956,22 +3593,27 @@
         "type": "object",
         "description": "A session's pinned generation or reload-pending state changed.",
         "properties": {
-          "runtime_generation": {
+          "runtimeGeneration": {
             "type": "integer",
             "format": "int64"
           },
-          "latest_generation": {
+          "latestGeneration": {
             "type": "integer",
             "format": "int64"
           },
-          "reload_pending": {
+          "reloadPending": {
             "type": "boolean"
           }
         }
       },
+      "ProjectsUpdated": {
+        "type": "object",
+        "description": "The Project list changed; carries no fields.",
+        "properties": {}
+      },
       "ServerStopping": {
         "type": "object",
-        "description": "The Project list changed; carries no fields. Why the server is going away.",
+        "description": "Why the server is going away.",
         "properties": {
           "reason": {
             "type": "string"
@@ -3009,7 +3651,7 @@
         "type": "object",
         "description": "A session revert or its undo.",
         "properties": {
-          "message_id": {
+          "messageId": {
             "type": "string"
           },
           "undone": {
@@ -3057,7 +3699,7 @@
           "background": {
             "type": "boolean"
           },
-          "permission_mode": {
+          "permissionMode": {
             "type": "string"
           },
           "archived": {
@@ -3068,9 +3710,14 @@
           }
         }
       },
+      "SessionDeleted": {
+        "type": "object",
+        "description": "A session was deleted: its log is gone. Live-only (`seq` 0), for root sessions only, on the global stream (also with `interactions_only`).",
+        "properties": {}
+      },
       "MessageStarted": {
         "type": "object",
-        "description": "A session was deleted: its log is gone. Live-only (`seq` 0), for root sessions only, on the global stream (also with `interactions_only`). A message started.",
+        "description": "A message started.",
         "properties": {
           "message": {
             "type": "string"
@@ -3120,7 +3767,7 @@
           "tool": {
             "type": "string"
           },
-          "call_id": {
+          "callId": {
             "type": "string"
           }
         }
@@ -3135,7 +3782,7 @@
           "part": {
             "type": "string"
           },
-          "text_delta": {
+          "textDelta": {
             "type": "string"
           }
         }
@@ -3177,7 +3824,7 @@
           "code": {
             "type": "string"
           },
-          "error_message": {
+          "errorMessage": {
             "type": "string"
           }
         }
@@ -3192,25 +3839,25 @@
           "part": {
             "type": "string"
           },
-          "call_id": {
+          "callId": {
             "type": "string"
           },
           "state": {
             "$ref": "#/components/schemas/ToolExecutionState"
           },
-          "error_code": {
+          "errorCode": {
             "type": "string"
           },
-          "error_message": {
+          "errorMessage": {
             "type": "string"
           },
-          "input_json": {
+          "inputJson": {
             "type": "string"
           },
-          "output_json": {
+          "outputJson": {
             "type": "string"
           },
-          "duration_ms": {
+          "durationMs": {
             "type": "integer",
             "format": "int64"
           },
@@ -3298,7 +3945,7 @@
         "type": "object",
         "description": "A compaction folded part of the context behind a summary. Emitted by the automatic mid-turn strategies and by a manual `CompactSession`.",
         "properties": {
-          "until_seq": {
+          "untilSeq": {
             "type": "integer",
             "format": "int64"
           },
@@ -3308,7 +3955,7 @@
           "message": {
             "type": "string"
           },
-          "folded_count": {
+          "foldedCount": {
             "type": "integer",
             "format": "int64"
           },
@@ -3357,7 +4004,7 @@
           "payload": {
             "type": "object"
           },
-          "time_created": {
+          "timeCreated": {
             "type": "string",
             "format": "date-time"
           },
@@ -3433,7 +4080,7 @@
           "rejected": {
             "type": "boolean"
           },
-          "unsupported_reason": {
+          "unsupportedReason": {
             "type": "string"
           }
         }
@@ -3463,10 +4110,10 @@
           "question": {
             "$ref": "#/components/schemas/QuestionResponse"
           },
-          "permission_group": {
+          "permissionGroup": {
             "$ref": "#/components/schemas/PermissionGroupResponse"
           },
-          "question_batch": {
+          "questionBatch": {
             "$ref": "#/components/schemas/QuestionBatchResponse"
           }
         }
@@ -3496,11 +4143,11 @@
           "pattern": {
             "type": "string"
           },
-          "time_created": {
+          "timeCreated": {
             "type": "string",
             "format": "date-time"
           },
-          "project_id": {
+          "projectId": {
             "type": "string"
           },
           "rule": {
@@ -3509,7 +4156,7 @@
           "bucket": {
             "type": "string"
           },
-          "project_path": {
+          "projectPath": {
             "type": "string"
           }
         }
@@ -3553,6 +4200,11 @@
           }
         }
       },
+      "DeleteSavedRuleResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
       "PermissionGroupMember": {
         "type": "object",
         "description": "A single permission check awaiting approval.",
@@ -3560,10 +4212,10 @@
           "id": {
             "type": "string"
           },
-          "message_id": {
+          "messageId": {
             "type": "string"
           },
-          "call_id": {
+          "callId": {
             "type": "string"
           },
           "action": {
@@ -3584,26 +4236,26 @@
         "type": "object",
         "description": "",
         "properties": {
-          "group_key": {
+          "groupKey": {
             "type": "string"
           },
-          "group_pattern": {
+          "groupPattern": {
             "type": "string"
           },
-          "effect_class": {
+          "effectClass": {
             "type": "string"
           },
-          "member_count": {
+          "memberCount": {
             "type": "integer",
             "format": "int64"
           },
-          "sample_members": {
+          "sampleMembers": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/PermissionGroupMember"
             }
           },
-          "available_scopes": {
+          "availableScopes": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/ApprovalScope"
@@ -3664,13 +4316,13 @@
           "session": {
             "type": "string"
           },
-          "tool_or_effect": {
+          "toolOrEffect": {
             "type": "string"
           },
           "pattern": {
             "type": "string"
           },
-          "remaining_budget": {
+          "remainingBudget": {
             "type": "integer",
             "format": "int64"
           },
@@ -3745,6 +4397,11 @@
           }
         }
       },
+      "IngestLogResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
       "McpServerStatus": {
         "type": "object",
         "description": "Status of one MCP server.",
@@ -3764,7 +4421,7 @@
           "error": {
             "type": "string"
           },
-          "auth_required": {
+          "authRequired": {
             "type": "boolean"
           }
         }
@@ -3803,8 +4460,12 @@
               "type": "string"
             }
           },
-          "string> env": {
-            "$ref": "#/components/schemas/map<string,"
+          "env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "x-map-key": "string"
           }
         }
       },
@@ -3878,7 +4539,7 @@
         "type": "object",
         "description": "",
         "properties": {
-          "authorization_url": {
+          "authorizationUrl": {
             "type": "string"
           }
         }
@@ -3909,6 +4570,11 @@
             "type": "string"
           }
         }
+      },
+      "RemoveMcpAuthResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {}
       },
       "SessionMcpPeer": {
         "type": "object",
@@ -3968,7 +4634,7 @@
           "ephemeral": {
             "type": "boolean"
           },
-          "temp_chat": {
+          "tempChat": {
             "type": "boolean"
           }
         }
@@ -3998,15 +4664,15 @@
             "type": "integer",
             "format": "int64"
           },
-          "cache_read": {
+          "cacheRead": {
             "type": "integer",
             "format": "int64"
           },
-          "cache_write": {
+          "cacheWrite": {
             "type": "integer",
             "format": "int64"
           },
-          "reasoning_unknown": {
+          "reasoningUnknown": {
             "type": "boolean"
           }
         }
@@ -4036,28 +4702,28 @@
         "type": "object",
         "description": "A tool invocation requested by the model. One part covers the whole call: arguments, execution state, and (once finished) its output or error.",
         "properties": {
-          "call_id": {
+          "callId": {
             "type": "string"
           },
           "tool": {
             "type": "string"
           },
-          "input_json": {
+          "inputJson": {
             "type": "string"
           },
           "state": {
             "$ref": "#/components/schemas/ToolExecutionState"
           },
-          "error_code": {
+          "errorCode": {
             "type": "string"
           },
-          "error_message": {
+          "errorMessage": {
             "type": "string"
           },
-          "output_json": {
+          "outputJson": {
             "type": "string"
           },
-          "duration_ms": {
+          "durationMs": {
             "type": "integer",
             "format": "int64"
           }
@@ -4067,16 +4733,16 @@
         "type": "object",
         "description": "The outcome of a tool invocation.",
         "properties": {
-          "call_id": {
+          "callId": {
             "type": "string"
           },
           "output": {
             "type": "string"
           },
-          "error_code": {
+          "errorCode": {
             "type": "string"
           },
-          "error_message": {
+          "errorMessage": {
             "type": "string"
           }
         }
@@ -4117,10 +4783,10 @@
           "reasoning": {
             "$ref": "#/components/schemas/ReasoningPart"
           },
-          "tool_call": {
+          "toolCall": {
             "$ref": "#/components/schemas/ToolCallPart"
           },
-          "tool_result": {
+          "toolResult": {
             "$ref": "#/components/schemas/ToolResultPart"
           },
           "attachment": {
@@ -4156,15 +4822,15 @@
               "$ref": "#/components/schemas/PartInfo"
             }
           },
-          "time_created": {
+          "timeCreated": {
             "type": "string",
             "format": "date-time"
           },
-          "time_updated": {
+          "timeUpdated": {
             "type": "string",
             "format": "date-time"
           },
-          "finish_cause": {
+          "finishCause": {
             "$ref": "#/components/schemas/FinishCause"
           },
           "error": {
@@ -4173,7 +4839,7 @@
           "usage": {
             "$ref": "#/components/schemas/TokenUsage"
           },
-          "round_usage": {
+          "roundUsage": {
             "$ref": "#/components/schemas/TokenUsage"
           }
         }
@@ -4251,6 +4917,11 @@
           }
         }
       },
+      "DeleteMessagePartResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
       "TodoItem": {
         "type": "object",
         "description": "One todo item of a session's plan.",
@@ -4319,21 +4990,21 @@
             "type": "integer",
             "format": "int64"
           },
-          "output_path": {
+          "outputPath": {
             "type": "string"
           },
           "status": {
             "type": "string"
           },
-          "exit_code": {
+          "exitCode": {
             "type": "integer",
             "format": "int64"
           },
-          "started_at": {
+          "startedAt": {
             "type": "string",
             "format": "date-time"
           },
-          "finished_at": {
+          "finishedAt": {
             "type": "string",
             "format": "date-time"
           },
@@ -4351,6 +5022,11 @@
           }
         }
       },
+      "GetHealthRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
       "GetHealthResponse": {
         "type": "object",
         "description": "",
@@ -4365,7 +5041,7 @@
             "type": "integer",
             "format": "int64"
           },
-          "instance_id": {
+          "instanceId": {
             "type": "string"
           },
           "draining": {
@@ -4403,22 +5079,22 @@
             "type": "integer",
             "format": "int64"
           },
-          "instance_id": {
+          "instanceId": {
             "type": "string"
           },
           "draining": {
             "type": "boolean"
           },
-          "drain_url": {
+          "drainUrl": {
             "type": "string"
           },
-          "replacement_url": {
+          "replacementUrl": {
             "type": "string"
           },
-          "tui_build_id": {
+          "tuiBuildId": {
             "type": "string"
           },
-          "tui_web_build_id": {
+          "tuiWebBuildId": {
             "type": "string"
           }
         }
@@ -4514,16 +5190,16 @@
               "$ref": "#/components/schemas/Interaction"
             }
           },
-          "saved_rules": {
+          "savedRules": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/SavedRule"
             }
           },
-          "sessions_cursor": {
+          "sessionsCursor": {
             "type": "string"
           },
-          "context_files": {
+          "contextFiles": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/ContextFile"
@@ -4560,32 +5236,32 @@
           "session": {
             "type": "string"
           },
-          "resume_session": {
+          "resumeSession": {
             "type": "string"
           },
-          "resume_picker": {
+          "resumePicker": {
             "type": "boolean"
           },
-          "continue_session": {
+          "continueSession": {
             "type": "boolean"
           },
-          "tail_messages": {
+          "tailMessages": {
             "type": "integer",
             "format": "int64"
           },
-          "known_extensions": {
+          "knownExtensions": {
             "type": "array",
             "items": {
               "type": "string"
             }
           },
-          "ensure_project": {
+          "ensureProject": {
             "type": "boolean"
           },
-          "create_ephemeral_if_none": {
+          "createEphemeralIfNone": {
             "type": "boolean"
           },
-          "unarchive_initial": {
+          "unarchiveInitial": {
             "type": "boolean"
           }
         }
@@ -4600,10 +5276,10 @@
           "trusted": {
             "type": "boolean"
           },
-          "active_project": {
+          "activeProject": {
             "$ref": "#/components/schemas/ProjectInfo"
           },
-          "project_created": {
+          "projectCreated": {
             "type": "boolean"
           },
           "trust": {
@@ -4627,19 +5303,19 @@
               "$ref": "#/components/schemas/ProviderProtocol"
             }
           },
-          "permission_modes": {
+          "permissionModes": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/PermissionModeSummary"
             }
           },
-          "command_diagnostics": {
+          "commandDiagnostics": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/CatalogDiagnostic"
             }
           },
-          "skill_diagnostics": {
+          "skillDiagnostics": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/CatalogDiagnostic"
@@ -4651,34 +5327,34 @@
               "$ref": "#/components/schemas/SessionInfo"
             }
           },
-          "initial_session": {
+          "initialSession": {
             "$ref": "#/components/schemas/SessionInfo"
           },
-          "initial_session_created": {
+          "initialSessionCreated": {
             "type": "boolean"
           },
-          "initial_session_resumed": {
+          "initialSessionResumed": {
             "type": "boolean"
           },
-          "initial_session_missing": {
+          "initialSessionMissing": {
             "type": "string"
           },
-          "initial_messages": {
+          "initialMessages": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/MessageInfo"
             }
           },
-          "has_older_messages": {
+          "hasOlderMessages": {
             "type": "boolean"
           },
-          "older_messages_cursor": {
+          "olderMessagesCursor": {
             "type": "string"
           },
-          "initial_todos": {
+          "initialTodos": {
             "$ref": "#/components/schemas/TodoList"
           },
-          "tui_extensions": {
+          "tuiExtensions": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/TuiExtensionDescriptor"
@@ -4690,7 +5366,7 @@
               "$ref": "#/components/schemas/BundleSummary"
             }
           },
-          "catalog_generation": {
+          "catalogGeneration": {
             "type": "integer",
             "format": "int64"
           }
@@ -4716,19 +5392,19 @@
             "type": "integer",
             "format": "int64"
           },
-          "instance_id": {
+          "instanceId": {
             "type": "string"
           },
           "version": {
             "type": "string"
           },
-          "handoff_started": {
+          "handoffStarted": {
             "type": "boolean"
           },
-          "next_url": {
+          "nextUrl": {
             "type": "string"
           },
-          "tui_build_id": {
+          "tuiBuildId": {
             "type": "string"
           },
           "errors": {
@@ -4746,7 +5422,7 @@
           "version": {
             "type": "string"
           },
-          "bundles_mode": {
+          "bundlesMode": {
             "type": "string"
           }
         }
@@ -4755,43 +5431,43 @@
         "type": "object",
         "description": "",
         "properties": {
-          "current_version": {
+          "currentVersion": {
             "type": "string"
           },
-          "target_version": {
+          "targetVersion": {
             "type": "string"
           },
-          "update_available": {
+          "updateAvailable": {
             "type": "boolean"
           },
-          "online_handoff": {
+          "onlineHandoff": {
             "type": "boolean"
           },
-          "handoff_note": {
+          "handoffNote": {
             "type": "string"
           },
-          "bundles_update_needed": {
+          "bundlesUpdateNeeded": {
             "type": "boolean"
           },
-          "bundles_to_update": {
+          "bundlesToUpdate": {
             "type": "array",
             "items": {
               "type": "string"
             }
           },
-          "release_url": {
+          "releaseUrl": {
             "type": "string"
           },
           "summary": {
             "type": "string"
           },
-          "rollback_available": {
+          "rollbackAvailable": {
             "type": "boolean"
           },
-          "previous_version": {
+          "previousVersion": {
             "type": "string"
           },
-          "in_progress": {
+          "inProgress": {
             "type": "boolean"
           }
         }
@@ -4803,7 +5479,7 @@
           "version": {
             "type": "string"
           },
-          "bundles_mode": {
+          "bundlesMode": {
             "type": "string"
           },
           "force": {
@@ -4818,7 +5494,7 @@
           "started": {
             "type": "boolean"
           },
-          "target_version": {
+          "targetVersion": {
             "type": "string"
           },
           "message": {
@@ -4842,7 +5518,7 @@
           "started": {
             "type": "boolean"
           },
-          "target_version": {
+          "targetVersion": {
             "type": "string"
           },
           "message": {
@@ -4866,15 +5542,15 @@
               "type": "string"
             }
           },
-          "created_at": {
+          "createdAt": {
             "type": "string",
             "format": "date-time"
           },
-          "updated_at": {
+          "updatedAt": {
             "type": "string",
             "format": "date-time"
           },
-          "session_count": {
+          "sessionCount": {
             "type": "integer",
             "format": "int64"
           },
@@ -5005,6 +5681,11 @@
             "type": "string"
           }
         }
+      },
+      "DeleteProjectResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {}
       },
       "ListProjectDirectoriesRequest": {
         "type": "object",
@@ -5160,13 +5841,13 @@
         "type": "object",
         "description": "",
         "properties": {
-          "canonical_path": {
+          "canonicalPath": {
             "type": "string"
           },
           "trust": {
             "type": "string"
           },
-          "detected_artifacts": {
+          "detectedArtifacts": {
             "type": "array",
             "items": {
               "type": "string"
@@ -5190,7 +5871,7 @@
         "type": "object",
         "description": "",
         "properties": {
-          "canonical_path": {
+          "canonicalPath": {
             "type": "string"
           },
           "trust": {
@@ -5220,6 +5901,11 @@
             "type": "string"
           }
         }
+      },
+      "ListShellsRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
       },
       "ListShellsResponse": {
         "type": "object",
@@ -5254,8 +5940,12 @@
           "cwd": {
             "type": "string"
           },
-          "string> env": {
-            "$ref": "#/components/schemas/map<string,"
+          "env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "x-map-key": "string"
           }
         }
       },
@@ -5293,6 +5983,11 @@
             "type": "string"
           }
         }
+      },
+      "DeletePtyResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {}
       },
       "CreateConnectTokenRequest": {
         "type": "object",
@@ -5424,7 +6119,7 @@
           "uploaded": {
             "$ref": "#/components/schemas/PtyUploaded"
           },
-          "upload_failed": {
+          "uploadFailed": {
             "$ref": "#/components/schemas/PtyUploadFailed"
           }
         }
@@ -5433,13 +6128,13 @@
         "type": "object",
         "description": "",
         "properties": {
-          "proxy_url": {
+          "proxyUrl": {
             "type": "string"
           },
           "transport": {
             "type": "string"
           },
-          "extra_ca_path": {
+          "extraCaPath": {
             "type": "string"
           },
           "ephemeral": {
@@ -5459,6 +6154,26 @@
           }
         }
       },
+      "DisconnectRelayRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
+      "GetRelayStatusRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
+      "GetRelayLinkRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
+      "RotateRelayKeyRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
       "RelayStatus": {
         "type": "object",
         "description": "",
@@ -5469,10 +6184,10 @@
           "proxy": {
             "type": "string"
           },
-          "room_id": {
+          "roomId": {
             "type": "string"
           },
-          "redacted_link": {
+          "redactedLink": {
             "type": "string"
           },
           "transport": {
@@ -5481,17 +6196,17 @@
           "binding": {
             "type": "string"
           },
-          "binding_reason": {
+          "bindingReason": {
             "type": "string"
           },
-          "last_error": {
+          "lastError": {
             "type": "string"
           },
-          "connected_since": {
+          "connectedSince": {
             "type": "string",
             "format": "date-time"
           },
-          "active_streams": {
+          "activeStreams": {
             "type": "integer",
             "format": "int64"
           },
@@ -5546,22 +6261,22 @@
           "background": {
             "type": "boolean"
           },
-          "time_created": {
+          "timeCreated": {
             "type": "string",
             "format": "date-time"
           },
-          "time_updated": {
+          "timeUpdated": {
             "type": "string",
             "format": "date-time"
           },
-          "last_seq": {
+          "lastSeq": {
             "type": "integer",
             "format": "int64"
           },
           "busy": {
             "type": "boolean"
           },
-          "permission_mode": {
+          "permissionMode": {
             "type": "string"
           },
           "extensions": {
@@ -5570,7 +6285,7 @@
           "usage": {
             "$ref": "#/components/schemas/TokenUsage"
           },
-          "forked_from": {
+          "forkedFrom": {
             "$ref": "#/components/schemas/ForkSource"
           },
           "revert": {
@@ -5579,29 +6294,29 @@
           "archived": {
             "type": "boolean"
           },
-          "archived_at": {
+          "archivedAt": {
             "type": "string",
             "format": "date-time"
           },
           "ephemeral": {
             "type": "boolean"
           },
-          "project_id": {
+          "projectId": {
             "type": "string"
           },
           "kind": {
             "$ref": "#/components/schemas/SessionKind"
           },
-          "effective_effort": {
+          "effectiveEffort": {
             "type": "string"
           },
-          "effort_source": {
+          "effortSource": {
             "$ref": "#/components/schemas/EffortSource"
           },
-          "temp_chat": {
+          "tempChat": {
             "type": "boolean"
           },
-          "bundles_outdated": {
+          "bundlesOutdated": {
             "type": "boolean"
           },
           "jobs": {
@@ -5613,33 +6328,33 @@
           "instructions": {
             "type": "string"
           },
-          "additional_roots": {
+          "additionalRoots": {
             "type": "array",
             "items": {
               "type": "string"
             }
           },
-          "own_cost": {
+          "ownCost": {
             "$ref": "#/components/schemas/SessionCost"
           },
-          "total_cost": {
+          "totalCost": {
             "$ref": "#/components/schemas/SessionCost"
           },
-          "runtime_generation": {
+          "runtimeGeneration": {
             "type": "integer",
             "format": "int64"
           },
-          "latest_generation": {
+          "latestGeneration": {
             "type": "integer",
             "format": "int64"
           },
-          "reload_pending": {
+          "reloadPending": {
             "type": "boolean"
           },
-          "pinned_server_instance": {
+          "pinnedServerInstance": {
             "type": "string"
           },
-          "server_update_available": {
+          "serverUpdateAvailable": {
             "type": "boolean"
           }
         }
@@ -5663,7 +6378,7 @@
           "session": {
             "type": "string"
           },
-          "message_id": {
+          "messageId": {
             "type": "string"
           }
         }
@@ -5672,13 +6387,13 @@
         "type": "object",
         "description": "A pending revert of a session.",
         "properties": {
-          "message_id": {
+          "messageId": {
             "type": "string"
           },
           "text": {
             "type": "string"
           },
-          "hidden_messages": {
+          "hiddenMessages": {
             "type": "integer",
             "format": "int64"
           },
@@ -5715,19 +6430,19 @@
           "ephemeral": {
             "type": "boolean"
           },
-          "project_id": {
+          "projectId": {
             "type": "string"
           },
           "kind": {
             "$ref": "#/components/schemas/SessionKind"
           },
-          "temp_chat": {
+          "tempChat": {
             "type": "boolean"
           },
           "instructions": {
             "type": "string"
           },
-          "additional_roots": {
+          "additionalRoots": {
             "type": "array",
             "items": {
               "type": "string"
@@ -5763,13 +6478,13 @@
           "page": {
             "$ref": "#/components/schemas/PageRequest"
           },
-          "include_archived": {
+          "includeArchived": {
             "type": "boolean"
           },
-          "archived_only": {
+          "archivedOnly": {
             "type": "boolean"
           },
-          "project_id": {
+          "projectId": {
             "type": "string"
           }
         }
@@ -5820,13 +6535,13 @@
           "background": {
             "type": "boolean"
           },
-          "permission_mode": {
+          "permissionMode": {
             "type": "string"
           },
           "archived": {
             "type": "boolean"
           },
-          "additional_roots": {
+          "additionalRoots": {
             "$ref": "#/components/schemas/AdditionalRoots"
           },
           "instructions": {
@@ -5852,6 +6567,11 @@
           }
         }
       },
+      "DeleteSessionResponse": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
       "ForkSessionRequest": {
         "type": "object",
         "description": "",
@@ -5859,11 +6579,11 @@
           "session": {
             "type": "string"
           },
-          "until_seq": {
+          "untilSeq": {
             "type": "integer",
             "format": "int64"
           },
-          "message_id": {
+          "messageId": {
             "type": "string"
           }
         }
@@ -5875,7 +6595,7 @@
           "session": {
             "$ref": "#/components/schemas/SessionInfo"
           },
-          "prompt_text": {
+          "promptText": {
             "type": "string"
           }
         }
@@ -5887,7 +6607,7 @@
           "session": {
             "type": "string"
           },
-          "until_seq": {
+          "untilSeq": {
             "type": "integer",
             "format": "int64"
           }
@@ -5897,7 +6617,7 @@
         "type": "object",
         "description": "",
         "properties": {
-          "compacted_until_seq": {
+          "compactedUntilSeq": {
             "type": "integer",
             "format": "int64"
           },
@@ -5931,14 +6651,14 @@
           "session": {
             "type": "string"
           },
-          "until_seq": {
+          "untilSeq": {
             "type": "integer",
             "format": "int64"
           },
           "undo": {
             "type": "boolean"
           },
-          "message_id": {
+          "messageId": {
             "type": "string"
           }
         }
@@ -5965,10 +6685,10 @@
           "session": {
             "type": "string"
           },
-          "force_cancel": {
+          "forceCancel": {
             "type": "boolean"
           },
-          "refresh_context": {
+          "refreshContext": {
             "type": "boolean"
           }
         }
@@ -5980,19 +6700,113 @@
           "session": {
             "$ref": "#/components/schemas/SessionInfo"
           },
-          "previous_generation": {
+          "previousGeneration": {
             "type": "integer",
             "format": "int64"
           },
-          "new_generation": {
+          "newGeneration": {
             "type": "integer",
             "format": "int64"
           },
-          "handoff_required": {
+          "handoffRequired": {
             "type": "boolean"
           },
-          "target_url": {
+          "targetUrl": {
             "type": "string"
+          }
+        }
+      },
+      "GetSettingsRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {}
+      },
+      "SettingsFileState": {
+        "type": "object",
+        "description": "One user configuration file as stored.",
+        "properties": {
+          "file": {
+            "$ref": "#/components/schemas/SettingsFile"
+          },
+          "path": {
+            "type": "string"
+          },
+          "exists": {
+            "type": "boolean"
+          },
+          "values": {
+            "type": "object"
+          },
+          "error": {
+            "type": "string"
+          }
+        }
+      },
+      "SettingsOverride": {
+        "type": "object",
+        "description": "A `config.toml` key whose effective value comes from a layer above the user's base file, so editing the base file does not change it.",
+        "properties": {
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source": {
+            "type": "string"
+          },
+          "value": {}
+        }
+      },
+      "SettingsState": {
+        "type": "object",
+        "description": "The user configuration files and how they apply to this process.",
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/SettingsFileState"
+          },
+          "permissions": {
+            "$ref": "#/components/schemas/SettingsFileState"
+          },
+          "overrides": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsOverride"
+            }
+          },
+          "profile": {
+            "type": "string"
+          },
+          "restartRequired": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SettingsEdit": {
+        "type": "object",
+        "description": "One key to set or remove.",
+        "properties": {
+          "path": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "value": {}
+        }
+      },
+      "UpdateSettingsRequest": {
+        "type": "object",
+        "description": "",
+        "properties": {
+          "file": {
+            "$ref": "#/components/schemas/SettingsFile"
+          },
+          "edits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SettingsEdit"
+            }
           }
         }
       },
@@ -6106,10 +6920,10 @@
           "finish": {
             "$ref": "#/components/schemas/FinishReason"
           },
-          "error_code": {
+          "errorCode": {
             "type": "string"
           },
-          "error_message": {
+          "errorMessage": {
             "type": "string"
           }
         }
@@ -6136,7 +6950,7 @@
           "turn": {
             "type": "string"
           },
-          "timeout_ms": {
+          "timeoutMs": {
             "type": "integer",
             "format": "int64"
           }
@@ -6146,7 +6960,7 @@
         "type": "object",
         "description": "",
         "properties": {
-          "only_if_current": {
+          "onlyIfCurrent": {
             "type": "boolean"
           },
           "session": {
@@ -6177,6 +6991,49 @@
           "AGENT_MODEL_SOURCE_CONFIGURED",
           "AGENT_MODEL_SOURCE_REMEMBERED",
           "AGENT_MODEL_SOURCE_DEFAULT"
+        ]
+      },
+      "ProviderTypeAuth": {
+        "type": "string",
+        "description": "How a provider of a type proves who is calling.",
+        "enum": [
+          "PROVIDER_TYPE_AUTH_UNSPECIFIED",
+          "PROVIDER_TYPE_AUTH_API_KEY",
+          "PROVIDER_TYPE_AUTH_NONE",
+          "PROVIDER_TYPE_AUTH_SIGN_IN"
+        ]
+      },
+      "FormFieldKind": {
+        "type": "string",
+        "description": "What a form field holds.",
+        "enum": [
+          "FORM_FIELD_KIND_UNSPECIFIED",
+          "FORM_FIELD_KIND_TEXT",
+          "FORM_FIELD_KIND_SECRET",
+          "FORM_FIELD_KIND_URL",
+          "FORM_FIELD_KIND_CHOICE"
+        ]
+      },
+      "ProviderLoginState": {
+        "type": "string",
+        "description": "Where a sign-in is.",
+        "enum": [
+          "PROVIDER_LOGIN_STATE_UNSPECIFIED",
+          "PROVIDER_LOGIN_STATE_WORKING",
+          "PROVIDER_LOGIN_STATE_WAITING",
+          "PROVIDER_LOGIN_STATE_SUCCEEDED",
+          "PROVIDER_LOGIN_STATE_FAILED",
+          "PROVIDER_LOGIN_STATE_CANCELLED"
+        ]
+      },
+      "ProviderLoginWait": {
+        "type": "string",
+        "description": "How the flow waits once the person has the page.",
+        "enum": [
+          "PROVIDER_LOGIN_WAIT_UNSPECIFIED",
+          "PROVIDER_LOGIN_WAIT_CALLBACK",
+          "PROVIDER_LOGIN_WAIT_POLL",
+          "PROVIDER_LOGIN_WAIT_ANSWER"
         ]
       },
       "AuthStatus": {
@@ -6370,6 +7227,15 @@
           "SESSION_KIND_UNSPECIFIED",
           "SESSION_KIND_PROJECT",
           "SESSION_KIND_TEMPORARY"
+        ]
+      },
+      "SettingsFile": {
+        "type": "string",
+        "description": "One of the user configuration files.",
+        "enum": [
+          "SETTINGS_FILE_UNSPECIFIED",
+          "SETTINGS_FILE_CONFIG",
+          "SETTINGS_FILE_PERMISSIONS"
         ]
       },
       "TurnState": {

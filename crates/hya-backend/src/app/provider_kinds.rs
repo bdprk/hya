@@ -159,6 +159,15 @@ impl ProviderKinds {
         self.process_kinds.get(self.canon(l))
     }
 
+    /// Returns whether a provider of kind `l` may omit `base_url`: a process
+    /// provider that declared `endpoint: none` because it reaches its service
+    /// on its own (such as one driving a local CLI).
+    pub(crate) fn endpoint_optional(&self, l: &str) -> bool {
+        self.process_provider(l).is_some_and(|p| {
+            p.info().endpoint == crate::plugin::messages::ProviderEndpointWire::None
+        })
+    }
+
     pub(crate) fn supports_oauth(&self, l: &str) -> bool {
         self.kinds.supports_oauth(self.canon(l))
     }
