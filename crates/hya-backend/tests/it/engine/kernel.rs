@@ -1899,10 +1899,12 @@ async fn read_image_reaches_model_once_live_and_replayed_and_handles_oversized()
         messages[tool + 1]["content"][1],
         json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{BOARD_PNG}")}})
     );
-    for later in &wire[2..] {
+    for (later, request) in wire[2..].iter().zip(&requests[2..]) {
         let s = later.to_string();
         assert!(!s.contains(BOARD_PNG));
-        assert!(s.contains("Image file (image/png, 80 bytes).\\n\\n[An image is sent to you only"));
+        assert!(s.contains("Image file (image/png, 80 bytes).\\n\\n[Earlier image omitted."));
+        let internal = serde_json::to_string(&request.messages).unwrap();
+        assert!(!internal.contains(BOARD_PNG));
     }
     let envelopes = fx.store.replay(fx.session).await.unwrap();
     for (step, sent) in wire.iter().enumerate().skip(1) {
