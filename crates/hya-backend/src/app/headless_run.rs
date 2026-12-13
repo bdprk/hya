@@ -36,10 +36,19 @@ pub(crate) async fn run_headless_lead(
     if let Some(sink) = engine.job_sink() {
         sink.set_auto_wake(false);
     }
-    let gate = match crate::tool::deadline::current() {
-        Some(_) => absent_request_paths(&prompt),
-        None => Vec::new(),
+    let workspace = match crate::tool::deadline::current() {
+        Some(_) => None,
+        None => {
+            let p = engine.read_projection_shared(session).await?;
+            Some(
+                p.session
+                    .workdir
+                    .as_ref()
+                    .map_or_else(|| agent.workdir.clone(), PathBuf::from),
+            )
+        }
     };
+    let gate = absent_request_paths(&prompt, workspace.as_deref());
     let Some(prompt) = engine
         .admit_turn(session, TurnStart::Always, &cancel, async {
             engine.admit_user_prompt(session, prompt).await.map(Some)
@@ -58,7 +67,16 @@ pub(crate) async fn run_headless_lead(
     engine
         .headless_run_lines(session, HeadlessRunPhase::Start)
         .await;
-    let finish = run_lead(engine, session, agent, cancel, prompt, &gate).await;
+    let finish = run_lead(
+        engine,
+        session,
+        agent,
+        cancel,
+        prompt,
+        &gate,
+        workspace.as_deref(),
+    )
+    .await;
     engine
         .headless_run_lines(session, HeadlessRunPhase::End)
         .await;
@@ -103,6 +121,7 @@ async fn run_lead(
     cancel: CancellationToken,
     initial_prompt: AdmittedTurn,
     gate: &[PathBuf],
+    workspace: Option<&Path>,
 ) -> Result<FinishReason, CoreError> {
     let (mut ignored, mut notices, mut last_notice) = (0u32, 0u32, None::<MessageId>);
     let (mut initial_prompt, mut completion_checked, mut ran_known_tool) =
@@ -125,7 +144,9 @@ async fn run_lead(
         let mut work = engine
             .headless_run_lines(session, HeadlessRunPhase::TurnEnded { finish })
             .await;
-        work.extend(missing_deliverables(gate));
+        if deadline.is_some() {
+            work.extend(missing_deliverables(gate, None));
+        }
         let proj = engine.read_projection_shared(session).await?;
         let narr = narration(&proj, finish).or_else(|| {
             if ran_known_tool || notices != 0 {
@@ -151,34 +172,36 @@ async fn run_lead(
             continue;
         }
         if work.is_empty() && narr.is_none() {
-            let has_check = proj.session.messages.iter().any(|m| {
-                m.role == Role::System
-                    && m.parts.iter().any(|p| {
-                        matches!(
-                            p,
-                            PartProjection::Text { text, .. }
-                                if crate::core_kernel::kernel::is_completion_check(text)
-                        )
-                    })
-            });
-            if !completion_checked
-                && deadline.is_some_and(|d| d.remaining() > 2 * d.final_window())
-                && ran_known_tool
-                && !has_check
-                && !cancel.is_cancelled()
-            {
-                completion_checked = true;
-                engine
-                    .inject_system_message(
-                        session,
-                        crate::core_kernel::kernel::COMPLETION_CHECK.into(),
-                    )
-                    .await?;
-                ignored = 0;
-                last_notice = None;
-                continue;
+            if completion_checked || !ran_known_tool || cancel.is_cancelled() {
+                return Ok(finish);
             }
-            return Ok(finish);
+            let note = if let Some(d) = deadline {
+                let has_check = proj.session.messages.iter().any(|m| {
+                    m.role == Role::System
+                        && m.parts.iter().any(|p| {
+                            matches!(
+                                p,
+                                PartProjection::Text { text, .. }
+                                    if crate::core_kernel::kernel::is_completion_check(text)
+                            )
+                        })
+                });
+                if has_check || d.remaining() <= 2 * d.final_window() {
+                    return Ok(finish);
+                }
+                crate::core_kernel::kernel::COMPLETION_CHECK.into()
+            } else {
+                // Examples and required absences must never hold an unbudgeted run open.
+                let Some(note) = missing_deliverables(gate, workspace) else {
+                    return Ok(finish);
+                };
+                note
+            };
+            completion_checked = true;
+            engine.inject_system_message(session, note).await?;
+            ignored = 0;
+            last_notice = None;
+            continue;
         }
         let mut notices_exhausted = deadline.is_none() && notices >= MAX_NOTICES_WITHOUT_BUDGET;
         if let Some(since) = last_notice {
@@ -211,10 +234,35 @@ async fn run_lead(
     }
 }
 
-/// Deliverable gate (on with `--time-budget`): absolute paths the request names that
-/// do not exist when the run starts. The run does not end while one is still missing.
+/// The unbudgeted reminder only considers paths within this session's workdir.
+/// Stop at the first missing component and avoid following links along the way.
+fn absent(path: &Path, workspace: Option<&Path>) -> bool {
+    let Some(root) = workspace else {
+        return !path.exists();
+    };
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    if relative
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return false;
+    }
+    let mut current = root.to_owned();
+    for name in relative {
+        current.push(name);
+        match current.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return false,
+            Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+    false
+}
+
 /// One-segment paths are skipped: in requests they are mostly URL routes (`/health`).
-fn absent_request_paths(request: &str) -> Vec<PathBuf> {
+fn absent_request_paths(request: &str, workspace: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for (i, _) in request.match_indices('/') {
         if request[..i]
@@ -229,7 +277,10 @@ fn absent_request_paths(request: &str) -> Vec<PathBuf> {
             .find(|c: char| !(c.is_alphanumeric() || "/._-".contains(c)))
             .unwrap_or(rest.len());
         let path = rest[..end].trim_end_matches(['.', '/']);
-        if path.matches('/').count() > 1 && !path.contains("//") && !Path::new(path).exists() {
+        if path.matches('/').count() > 1
+            && !path.contains("//")
+            && absent(Path::new(path), workspace)
+        {
             let path = PathBuf::from(path);
             if !out.contains(&path) {
                 out.push(path);
@@ -239,13 +290,21 @@ fn absent_request_paths(request: &str) -> Vec<PathBuf> {
     out
 }
 
-fn missing_deliverables(gate: &[PathBuf]) -> Option<String> {
+fn missing_deliverables(gate: &[PathBuf], workspace: Option<&Path>) -> Option<String> {
     let missing: Vec<_> = gate
         .iter()
-        .filter(|p| !p.exists())
+        .filter(|p| absent(p, workspace))
         .map(|p| format!("`{}`", p.display()))
         .collect();
     (!missing.is_empty()).then(|| {
+        if workspace.is_some() {
+            return format!(
+                "HEADLESS RUN — These workspace paths from the request are still missing: {}. \
+                 Finish any requested outputs before answering. Leave examples and paths that \
+                 should be absent alone. If nothing is missing, give your final answer now.",
+                missing.join(", ")
+            );
+        }
         format!(
             "The request names paths that did not exist when the run started and still do not: \
              {}.\n  → Create each one the request asks for; if the request does not ask for one, \
@@ -535,15 +594,56 @@ mod tests {
         let (have, out) = (dir.path().join("in.xml"), dir.path().join("out.xml"));
         std::fs::write(&have, "").unwrap();
         let (have, out) = (have.display(), out.display());
-        let gate = absent_request_paths(&format!(
-            "Tune {have} and save it as {out}. Then write `{out}/` (see \
+        let gate = absent_request_paths(
+            &format!(
+                "Tune {have} and save it as {out}. Then write `{out}/` (see \
              https://example.com{out}), serve /health and keep rel{out} too."
-        ));
+            ),
+            None,
+        );
         assert_eq!(gate, [PathBuf::from(out.to_string())]);
-        let line = missing_deliverables(&gate).unwrap();
+        let line = missing_deliverables(&gate, None).unwrap();
         assert!(line.contains(&format!("`{out}`")), "{line}");
         std::fs::write(out.to_string(), "").unwrap();
-        assert_eq!(missing_deliverables(&gate), None);
+        assert_eq!(missing_deliverables(&gate, None), None);
+    }
+
+    #[test]
+    fn workspace_reminder_checks_only_new_outputs_inside_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("input"), "").unwrap();
+        let wd = root.display();
+        let paths = absent_request_paths(
+            &format!(
+                "Read {wd}/input, save {wd}/out/result. Ignore {wd}/../other, {wd}/out/../../x, {wd}-elsewhere/file and /health."
+            ),
+            Some(root),
+        );
+        assert_eq!(paths, [root.join("out/result")]);
+        std::fs::remove_file(root.join("input")).unwrap();
+        assert!(
+            missing_deliverables(&paths, Some(root))
+                .unwrap()
+                .contains("out/result")
+        );
+        std::fs::create_dir(root.join("out")).unwrap();
+        std::fs::write(&paths[0], "ok").unwrap();
+        assert_eq!(missing_deliverables(&paths, Some(root)), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_reminder_skips_symlinked_directories_on_both_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let request = format!("Save {}/out/result", root.display());
+        let paths = absent_request_paths(&request, Some(root));
+        assert_eq!(paths.len(), 1);
+        std::os::unix::fs::symlink(other.path(), root.join("out")).unwrap();
+        assert!(absent_request_paths(&request, Some(root)).is_empty());
+        assert_eq!(missing_deliverables(&paths, Some(root)), None);
     }
 
     #[tokio::test(start_paused = true)]

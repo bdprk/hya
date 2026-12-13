@@ -48,12 +48,26 @@ You can also bound total wall-clock execution time with `--time-budget <SECS>`, 
 hya exec --ephemeral --time-budget 300 "Run the test suite and report any flaky tests"
 ```
 
-`--time-budget` also turns on the deliverable gate. At the start of the run, hya records every absolute path in the prompt that does not exist yet, such as `/app/model.xml` in "save the tuned model as `/app/model.xml`". While any of those paths is still missing, the run does not end when the model finishes its turn: hya lists the missing paths and asks the model to create the ones the request asks for. If a listed path is not a deliverable (for example, an example path in the prompt), the model can say so in its final message, and the run ends after at most two more turns. Relative paths and one-segment paths such as `/health` (usually URL routes) are not tracked. Without `--time-budget`, the gate is off.
+In direct `hya exec` runs, hya checks for absolute paths named in the prompt
+that were absent at the start and are still missing when the model finishes.
+For example, a prompt might ask for a report at `/work/report.txt`. The check
+skips relative paths and one-segment paths such as `/health`.
+
+- Without a time budget, once the lead has used a tool and would otherwise
+  finish, hya can send **one** reminder about missing paths inside the session
+  work directory. It skips paths containing `..` components and symbolic links.
+  The lead can finish with a path still absent, for example when the prompt
+  used it as an example or asked for its removal.
+- `--time-budget` enables the deliverable gate across absolute paths. While a
+  path is missing, hya asks the model to create the outputs the request calls
+  for. If a path was only an example, the model can explain that in its final
+  message. The gate stops after at most two consecutive replies without a
+  tool call or when the deadline expires.
 
 After a tool runs, `hya exec --time-budget <SECS>` can ask the model for one
 completion check before exit when enough time remains. It asks the model
 to reuse checks that still cover the final state and investigate only missing
-or stale evidence. Without a budget, hya skips this extra review.
+or stale evidence. Without a budget, hya skips this broader review.
 
 The built-in `bash` tool kills a command's process group when its effective timeout expires
 and returns the output captured so far. In a budgeted run, an omitted `timeout` is limited
