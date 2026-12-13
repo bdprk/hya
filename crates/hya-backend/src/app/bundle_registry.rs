@@ -932,8 +932,9 @@ impl BundleRegistry {
         let records = sqlx::query(INSTALLED_ROWS)
             .fetch_all(&mut *tx)
             .await?
-            .iter()
-            .map(record_from_row)
+            // Drop each row's large blobs as the owned record replaces it.
+            .into_iter()
+            .map(|row| record_from_row(&row))
             .collect::<Result<Vec<_>, _>>()?;
         tx.commit().await?;
 
