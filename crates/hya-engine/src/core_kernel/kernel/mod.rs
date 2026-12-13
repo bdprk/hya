@@ -40,10 +40,10 @@ pub const AGENT: &str = "kernel";
 pub const EMPTY_TURN_NOTICES: usize = 2;
 const PROGRESS_CHECK_OUTPUT: u64 = 16_384;
 const PROGRESS_CHECK: &str = concat!(
-    "[hya] Progress check: compare the current result and evidence with the user's requirements. ",
-    "If all are verified, finish now. Otherwise focus the next action on a concrete gap. ",
-    "Respect requested optimization goals and stopping conditions. Skip unrequested refinements. ",
-    "No reply to this notice is needed.",
+    "[hya] Progress check: if the evidence covers the request, finish now. ",
+    "Otherwise challenge the least supported assumption. Where requirements interact, ",
+    "consider a small case that checks them together. Respect the user's goals and ",
+    "stopping conditions. Skip unrequested refinements. No reply needed.",
 );
 pub const COMPLETION_CHECK: &str = concat!(
     "[hya] Completion check, sent once before this run ends. Compare the result with the request itself, not with your memory of it.\n",
