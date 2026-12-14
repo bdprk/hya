@@ -212,6 +212,66 @@ HTTP errors return `{"error": {"code": "...", "message": "..."}}`. Because multi
 
 ---
 
+## Settings Endpoints (`Settings`)
+
+Settings UIs read and edit the user's own `config.toml` and `permissions.toml` (the files `hya config paths` names) through `GET /v2/settings` and `PATCH /v2/settings` (`Sdk::get_settings`, `Sdk::update_settings`).
+
+- **Read.** `GET /v2/settings` returns each file as stored (`values`: its own keys, no defaults and no other layers), its `path`, whether it `exists`, and an `error` when it cannot be read or fails validation. Secret values (keys named like API keys, tokens, passwords, credentials or cookies, and every value under `env` and `headers`) read as `"<redacted>"`; `{env:VAR}` and `{file:path}` references are shown. `overrides` lists the `config.toml` keys a profile, environment variable or command-line flag sets for this process (`source`: `profile:<name>`, `env:<VAR>`, `cli:<flag>`), so editing the base file would not change them. `profile` is the active profile.
+- **Edit.** `PATCH /v2/settings` takes `file` (`SETTINGS_FILE_CONFIG` or `SETTINGS_FILE_PERMISSIONS`) and `edits`, each a key `path` from the file's root and a `value`; a missing or `null` value removes the key and prunes tables it leaves empty. A JSON object becomes a TOML table (an existing inline table stays inline), and numbers without a fraction become integers. Replacing a table removes omitted keys and preserves the order and comments of surviving keys. Integers must be between −9,007,199,254,740,991 and 9,007,199,254,740,991. A larger magnitude produces a file error on read and an omitted override value. Saving unchanged values leaves the file untouched. The edits apply together under the file's lock and are validated with the startup rules: an invalid result returns `invalid_argument` and writes nothing. `schema_version` cannot be edited, and a value containing `"<redacted>"` is refused.
+- **When edits apply.** `permissions.toml` edits apply live. The daemon reloads direct edits to `default_agent`, `reasoning`, `context.compact_max_context` and `bundles.session_idle_secs` for new turns. Other config edits (and all config edits on servers without live reload) set `restartRequired` until restart to guarantee full application. Some changes can take effect earlier. The saved values reflect the edit immediately. The active profile, overrides and permissions file path stay those of the running server until restart. Trusted projects reload the saved preset against the running permissions file. Keep the pending preset in both files when switching paths until restart.
+
+```sh
+curl -sS -X PATCH "$base/v2/settings" \
+  -H 'content-type: application/json' \
+  -d '{"file": "SETTINGS_FILE_CONFIG", "edits": [{"path": ["context", "compact_max_context"], "value": 200000}]}'
+```
+
+---
+
+## Provider Setup & Sign-in (`Catalog`, `Auth`)
+
+Clients that let people add model providers use the catalog and auth endpoints (all on `Sdk`):
+
+- **Providers.** `GET /v2/providers` (`list_providers`) lists configured providers and the registered protocol kinds. `PUT /v2/providers/{id}` (`upsert_provider`) creates or updates a `models.toml` entry from `kind`, `baseUrl` and an optional `apiKey`, then fetches its models. `DELETE /v2/providers/{id}` (`remove_provider`) removes the entry with its saved credentials and cached models, like `hya provider remove`; `references` lists `config.toml` keys that still name one of its models. `POST /v2/providers/{id}/refresh` and `POST /v2/providers/{id}/test` refetch models and probe one.
+- **Types.** `GET /v2/auth/provider-types` (`list_provider_types`) lists what can be added, as a client builds its "Add provider" picker: presets (`preset:<id>`, only when their protocol is registered), a custom endpoint per protocol (`protocol:<kind>` or `bundle:<kind>` for a process provider), each provider a bundle runs without an endpoint (`bundle:<kind>`, a process provider that declared `endpoint: "none"`, such as one driving a local CLI; its form asks for no `base_url`, and `upsert_provider` accepts an empty one for it), and each registered sign-in flow (`sign-in:<oauth type>`, including flows from bundles). `bundleId` names the bundle that registered a type's protocol or flow (empty for hya's built-in protocol and presets); types follow the bundle catalog, so a client re-reads this list after a bundle change. Each type carries `auth` (`API_KEY`, `NONE` or `SIGN_IN`), the `kind` to write, a `suggestedProviderId`, and `fields`: the form to render, each with a `key`, `label`, `help`, `kind` (`TEXT`, `SECRET`, `URL`, `CHOICE`), `required`, `defaultValue` and `placeholder`. Use the returned fields to render the form. For process providers, `API_KEY` means the form accepts a key. A provider that handles its own sign-in can leave this field empty. A model that overrides the protocol with an HTTP protocol still needs a provider URL.
+- **Sign-in sessions.** `POST /v2/auth/logins` (`start_provider_login`) starts the flow named by `oauthType` for `providerId`, running it inside the server, and returns a `ProviderLogin`. Set `local: true` only if the browser can reach the server's loopback listener. A remote client must hide flows marked `requiresLoopback`. The server rejects those flows when `local` is false. Other flows can offer a pasted code or device polling. Starting a sign-in cancels the previous flow if it has not begun saving. Follow it with `GET /v2/auth/logins/{id}?after=<revision>&waitMs=<ms>` (`get_provider_login`), which waits up to `waitMs` (at most 30000) for a newer `revision`. While `state` is `WAITING`, `step` says what to show: the `url` to open (the server never opens a browser; the client does, when `openBrowser` is set), a `verificationCode` to display, and `wait`: `CALLBACK` (the browser returns to hya by itself), `POLL` (the provider is polled until the person approves), or `ANSWER` (render `step.fields`, today a single secret `code`, and send them with `POST …/answer`, `answer_provider_login`). `POST …/cancel` stops a flow before saving. Once saving begins, cancellation returns the current state and the client keeps polling until the result is final. The session ends `SUCCEEDED` with `result` (account, endpoint, models and the rebuilt `provider`), `FAILED` with `error`, or `CANCELLED`; finished sessions are kept for 10 minutes.
+
+```sh
+id=$(curl -sS -X POST "$base/v2/auth/logins" -H 'content-type: application/json' \
+  -d '{"providerId": "anthropic", "oauthType": "claude-plan"}' | jq -r .loginId)
+curl -sS "$base/v2/auth/logins/$id?after=1&waitMs=10000" | jq .step
+curl -sS -X POST "$base/v2/auth/logins/$id/answer" -H 'content-type: application/json' \
+  -d '{"values": {"code": "<code#state from the page>"}}'
+```
+
+---
+
+## Bundle Management & Registries (`Catalog`)
+
+Installing, uninstalling, enabling or disabling a bundle refreshes the scope and returns a `BundleChange`. Clients can then reload `GET /v2/auth/provider-types`. A process provider appears as `bundle:<kind>` and a custom endpoint as `protocol:<kind>`. Both identify their source with `bundleId` when registered by a bundle.
+
+Editing the registry list takes effect on the next search or install. Adding a registry returns `BundleRegistryInfo`. Removing one returns the remaining entries in `RemoveBundleRegistryResponse`. Neither action refreshes installed bundles.
+
+- **Installed.** `GET /v2/bundles?directory=<dir>` (`list_bundles`) lists bundles with `scope`, `state`, `enabled`, `removable` and `components`, like `hya bundle list`. `POST /v2/bundles:install` (`install_bundle`) installs a `.hyabundle` from an absolute path on the server's machine; `POST /v2/bundles:uninstall` (`uninstall_bundle`) and `POST /v2/bundles:set-enabled` (`set_bundle_enabled`) remove and switch bundles; `POST /v2/bundles:refresh` (`refresh_bundles`) re-reads the catalog.
+- **Registries.** `GET /v2/bundle-registries` (`list_bundle_registries`) lists the registries installs try, in order: `official` first (unless removed), then added ones, like `hya bundle registry list`. `PUT /v2/bundle-registries/{name}` (`add_bundle_registry`) adds one or changes its `url` (`https://`, loopback `http://`, or `file://`); `DELETE /v2/bundle-registries/{name}` (`remove_bundle_registry`) removes one and returns the rest. Removing `official` turns hya's registry off until it is added again. The list is the user's `bundle-registries.json` beside `config.toml`, shared with the CLI and every profile.
+- **Search.** `GET /v2/registry-bundles?query=<text>&registry=<name>` (`search_registry_bundles`) lists what the registries' indexes offer, matching `query` against id, summary, tags and capabilities (empty lists everything). Each `RegistryBundle` carries `latestVersion`, `runtimeKind`, `trustTier`, `capabilities`, `supportedTargets`, the `registry` listing it, and `installedVersion` when it is in the user registry. A registry that cannot be read is reported in `errors` while the others are listed.
+- **Install from a registry.** `POST /v2/bundles:install-from-registry` (`install_registry_bundle`) installs `bundle` (`publisher/name`, optionally `@version`) from `registry` (empty tries every registry) into the user registry, like `hya bundle install [--registry NAME] ID -y`: it resolves prerequisites, downloads and verifies archives for the server's platform, runs install self-checks, and refreshes. A newer version replaces the installed one, so this also upgrades. The request is the confirmation: show the bundle, its registry and `trustTier` before sending it. An unknown bundle or registry is `NOT_FOUND`; a bundle without an archive for this platform is `INVALID_ARGUMENT`.
+- **Batch installation and updates.** `POST /v2/bundles:update` (`update_bundles`) accepts `bundles`, a list of releases such as `publisher/name@1.2.3`, and an optional `registry`. New bundles can be installed alongside upgrades. For each release, the server uses the first registry offering the requested ID and version, or only the named registry. Omitting a version selects the newest compatible release in the first matching registry. The server resolves prerequisites, verifies archives, and commits all bundles in one registry transaction. A missing release, namespace conflict or failed self-check leaves all versions unchanged. The server then refreshes the scope once and returns `bundleIds` in request order and the `refresh` result. An empty list, duplicate ID or invalid ID returns `INVALID_ARGUMENT`. An unknown registry returns `NOT_FOUND`.
+
+Registry installs and updates leave user profile files unchanged. Use the CLI for profile setup.
+
+The SDK lets `search_registry_bundles` wait for each registry's own timeout so that it can return partial results. The 30-second local daemon timeout also excludes `install_bundle`, `install_registry_bundle`, `update_bundles` and `refresh_bundles`. When a registry is unreachable, an install without a registry name continues to the next registry. A malformed manifest stops resolution.
+
+```sh
+curl -sS -X PUT "$base/v2/bundle-registries/anyin233-agy" -H 'content-type: application/json' \
+  -d '{"url": "https://raw.githubusercontent.com/anyin233/hya-agy/main/registry"}'
+curl -sS "$base/v2/registry-bundles?query=agy" | jq '.bundles[] | {id, latestVersion, trustTier}'
+curl -sS -X POST "$base/v2/bundles:install-from-registry" -H 'content-type: application/json' \
+  -d '{"bundle": "anyin233/agy", "registry": "anyin233-agy"}' | jq .bundleId
+```
+
+---
+
 ## Bundle Endpoints (`BundleApi`) & `ExtensionEvent`s
 
 Core `hya.v2` services stay free of bundle-specific RPCs. Instead, [native](native-abi.md) and [JS/plugin](bundles.md) bundles expose HTTP/gRPC endpoints through **`hya.v2.BundleApi`** (percent-encoding `/` as `%2F` in `{bundle}`):

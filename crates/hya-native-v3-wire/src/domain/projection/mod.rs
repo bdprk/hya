@@ -753,6 +753,7 @@ impl Projection {
                             path: f.path.clone(),
                             before: f.before.clone(),
                             observed: f.observed,
+                            pinned: f.pinned,
                         }));
                 });
             }

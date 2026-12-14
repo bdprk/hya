@@ -478,6 +478,7 @@ fn codec_event_and_message_round_trips() {
                     size: 3,
                 },
                 observed: true,
+                pinned: true,
             }],
         },
         Event::PermissionGrantBudgetChanged {

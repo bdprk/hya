@@ -239,7 +239,8 @@ fn skill_info(s: SkillCatalogEntry, place: &CatalogPlace) -> SkillInfo {
         place
             .workdir()
             .into_iter()
-            .chain(place.roots().iter().map(PathBuf::as_path))
+            // Discovery returns physical paths even for an aliased directory.
+            .chain(place.scope().roots().iter().map(PathBuf::as_path))
             .any(|r| s.path.starts_with(r))
     };
     let source = match s.origin {

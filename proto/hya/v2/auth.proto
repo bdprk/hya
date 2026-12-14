@@ -27,6 +27,39 @@ service Auth {
   // hya.http: DELETE /v2/auth/{provider_id}
   rpc RemoveProviderAuth(RemoveProviderAuthRequest) returns (RemoveProviderAuthResponse);
 
+  // Kinds of provider a person can add: hya's presets, a custom endpoint
+  // for each registered protocol, and each sign-in flow the enabled bundles
+  // register. Each type carries the form a settings UI shows for it.
+  //
+  // hya.http: GET /v2/auth/provider-types
+  rpc ListProviderTypes(ListProviderTypesRequest) returns (ListProviderTypesResponse);
+
+  // Start an interactive sign-in (OAuth or device code) with one of the
+  // flows in `ListProviderTypes`. The server runs the flow, including its
+  // loopback listener, and reports each step that needs the person through
+  // `GetProviderLogin`. On success the account is saved, a missing provider
+  // entry is created in `models.toml`, and the provider is rebuilt live.
+  //
+  // hya.http: POST /v2/auth/logins
+  rpc StartProviderLogin(StartProviderLoginRequest) returns (ProviderLogin);
+
+  // A sign-in's state. With `wait_ms`, waits up to that long for a revision
+  // newer than `after` (long poll).
+  //
+  // hya.http: GET /v2/auth/logins/{login_id}
+  rpc GetProviderLogin(GetProviderLoginRequest) returns (ProviderLogin);
+
+  // Answer the current step's form, such as a pasted `code#state` or
+  // callback URL.
+  //
+  // hya.http: POST /v2/auth/logins/{login_id}/answer
+  rpc AnswerProviderLogin(AnswerProviderLoginRequest) returns (ProviderLogin);
+
+  // Stop a sign-in before it starts saving. Once saving begins, return the
+  // current state and let the sign-in finish. CANCELLED means nothing was saved.
+  //
+  // hya.http: POST /v2/auth/logins/{login_id}/cancel
+  rpc CancelProviderLogin(CancelProviderLoginRequest) returns (ProviderLogin);
 }
 
 message ListProviderAuthRequest {}
@@ -81,4 +114,213 @@ message RemoveProviderAuthResponse {
   // The provider after the live rebuild; unset when the id is not a
   // configured provider.
   ProviderInfo provider = 1;
+}
+
+message ListProviderTypesRequest {}
+
+message ListProviderTypesResponse {
+  // Presets first, then custom protocols, then sign-in flows.
+  repeated ProviderType types = 1;
+}
+
+// How a provider of a type proves who is calling.
+enum ProviderTypeAuth {
+  // Unset sentinel; never emitted by the server.
+  PROVIDER_TYPE_AUTH_UNSPECIFIED = 0;
+  // An API key, saved with `SetProviderAuth` or `UpsertProvider`.
+  PROVIDER_TYPE_AUTH_API_KEY = 1;
+  // No credential (a local server such as Ollama).
+  PROVIDER_TYPE_AUTH_NONE = 2;
+  // An interactive sign-in started with `StartProviderLogin`.
+  PROVIDER_TYPE_AUTH_SIGN_IN = 3;
+}
+
+// One kind of provider a person can add.
+message ProviderType {
+  // Stable id: `preset:<id>` for a hya preset, `protocol:<kind>` for a
+  // custom endpoint, `bundle:<kind>` for a provider a bundle runs itself
+  // (a process provider, such as one that drives a local CLI), or
+  // `sign-in:<oauth_type>` for a sign-in flow.
+  string id = 1;
+  // Short name for a picker.
+  string label = 2;
+  // One line on what the type is for.
+  string description = 3;
+  // How it authenticates.
+  ProviderTypeAuth auth = 4;
+  // Protocol `kind` the provider entry uses.
+  string kind = 5;
+  // Provider id to suggest for a new provider; the person may change it.
+  string suggested_provider_id = 6;
+  // For `PROVIDER_TYPE_AUTH_SIGN_IN`: the flow's `oauth_type`.
+  string oauth_type = 7;
+  // For a sign-in flow: whether it can finish through hya's loopback
+  // listener, which needs a browser on the server's machine.
+  bool supports_loopback = 8;
+  // The form to show, in order. Keys a client passes on: `provider_id`,
+  // `base_url`, `api_key` and `proxy` to `UpsertProvider`, and
+  // `provider_id`, `label`, `base_url` and `proxy` to `StartProviderLogin`.
+  repeated FormField fields = 9;
+  // Bundle that registered the protocol or sign-in flow, such as
+  // `anyin233/agy`; empty for hya's built-in protocol and presets. A type
+  // appears when its bundle is enabled and leaves when it is removed.
+  string bundle_id = 10;
+  // Only offer this flow to clients with a browser on the server's machine.
+  bool requires_loopback = 11;
+}
+
+// What a form field holds.
+enum FormFieldKind {
+  // Unset sentinel; never emitted by the server.
+  FORM_FIELD_KIND_UNSPECIFIED = 0;
+  // One line of text.
+  FORM_FIELD_KIND_TEXT = 1;
+  // A secret: shown masked and never echoed back by the server.
+  FORM_FIELD_KIND_SECRET = 2;
+  // An `http://` or `https://` URL.
+  FORM_FIELD_KIND_URL = 3;
+  // One of `choices`.
+  FORM_FIELD_KIND_CHOICE = 4;
+}
+
+// One field of a form a server or bundle asks a client to show.
+message FormField {
+  // Key the value is returned under.
+  string key = 1;
+  // Label shown beside the field.
+  string label = 2;
+  // One line of help under the label.
+  string help = 3;
+  // What the field holds.
+  FormFieldKind kind = 4;
+  // Whether a value is needed to go on.
+  bool required = 5;
+  // Value to start with; empty for none.
+  string default_value = 6;
+  // Hint shown while the field is empty.
+  string placeholder = 7;
+  // For `FORM_FIELD_KIND_CHOICE`: the allowed values.
+  repeated string choices = 8;
+}
+
+message StartProviderLoginRequest {
+  // Provider id the account is saved under; created in `models.toml` when
+  // missing.
+  string provider_id = 1;
+  // Sign-in flow, a `ProviderType.oauth_type`.
+  string oauth_type = 2;
+  // The client runs on the server's machine, so a browser it opens can
+  // reach the server's loopback listener. When false, a flow that offers a
+  // pasted code uses it instead. A flow with requires_loopback is rejected.
+  bool local = 3;
+  // Optional account label (`[a-z0-9][a-z0-9_-]*`, not all digits).
+  string label = 4;
+  // Add another account instead of replacing the active one.
+  bool new_account = 5;
+  // Sign in again to this existing account id.
+  optional uint32 account = 6;
+  // Endpoint override for this account; empty keeps the flow's.
+  string base_url = 7;
+  // `http://` or `https://` proxy for this provider. The sign-in's own HTTP
+  // goes through it, and it is written to the provider's `models.toml`
+  // entry. Absent or empty keeps the entry's current `proxy`, if any.
+  optional string proxy = 8;
+}
+
+// Where a sign-in is.
+enum ProviderLoginState {
+  // Unset sentinel; never emitted by the server.
+  PROVIDER_LOGIN_STATE_UNSPECIFIED = 0;
+  // The flow is working; nothing is asked of the person.
+  PROVIDER_LOGIN_STATE_WORKING = 1;
+  // `step` says what the person must do.
+  PROVIDER_LOGIN_STATE_WAITING = 2;
+  // Signed in; `result` is set.
+  PROVIDER_LOGIN_STATE_SUCCEEDED = 3;
+  // Stopped with `error`; nothing was saved.
+  PROVIDER_LOGIN_STATE_FAILED = 4;
+  // Cancelled; nothing was saved.
+  PROVIDER_LOGIN_STATE_CANCELLED = 5;
+}
+
+// How the flow waits once the person has the page.
+enum ProviderLoginWait {
+  // Unset sentinel; never emitted by the server.
+  PROVIDER_LOGIN_WAIT_UNSPECIFIED = 0;
+  // The browser returns to hya's loopback listener by itself.
+  PROVIDER_LOGIN_WAIT_CALLBACK = 1;
+  // hya polls the provider until the person approves (device code).
+  PROVIDER_LOGIN_WAIT_POLL = 2;
+  // The person answers `fields` with `AnswerProviderLogin`.
+  PROVIDER_LOGIN_WAIT_ANSWER = 3;
+}
+
+// One step that needs the person.
+message ProviderLoginStep {
+  // Page to open; empty when the step only asks for `fields`.
+  string url = 1;
+  // Code to type on that page (device-code flows).
+  string verification_code = 2;
+  // How the flow waits.
+  ProviderLoginWait wait = 3;
+  // Instructions from the flow.
+  string message = 4;
+  // Whether the flow expects the page opened in a browser right away. The
+  // server never opens one; the client does.
+  bool open_browser = 5;
+  // For `PROVIDER_LOGIN_WAIT_ANSWER`: the form to answer.
+  repeated FormField fields = 6;
+}
+
+// What a finished sign-in saved.
+message ProviderLoginResult {
+  // Account id under the provider.
+  uint32 account = 1;
+  // Endpoint the account uses.
+  string endpoint = 2;
+  // Models the provider listed right after sign-in; empty when the list
+  // could not be fetched yet.
+  repeated string models = 3;
+  // The provider after the live rebuild; unset when it could not be read.
+  ProviderInfo provider = 4;
+}
+
+message ProviderLogin {
+  // Id for the other login calls.
+  string login_id = 1;
+  // Provider the account is saved under.
+  string provider_id = 2;
+  // Flow in use.
+  string oauth_type = 3;
+  // Where the sign-in is.
+  ProviderLoginState state = 4;
+  // Set while `state` is `PROVIDER_LOGIN_STATE_WAITING`.
+  ProviderLoginStep step = 5;
+  // Set when `state` is `PROVIDER_LOGIN_STATE_FAILED`.
+  string error = 6;
+  // Set when `state` is `PROVIDER_LOGIN_STATE_SUCCEEDED`.
+  ProviderLoginResult result = 7;
+  // Grows with every change; pass it to `GetProviderLogin.after`.
+  uint64 revision = 8;
+}
+
+message GetProviderLoginRequest {
+  // Sign-in id.
+  string login_id = 1;
+  // Wait for a revision newer than this one.
+  uint64 after = 2;
+  // Longest wait in milliseconds; 0 answers at once. Capped at 30000.
+  uint64 wait_ms = 3;
+}
+
+message AnswerProviderLoginRequest {
+  // Sign-in id.
+  string login_id = 1;
+  // Values of the current step's fields, by key.
+  map<string, string> values = 2;
+}
+
+message CancelProviderLoginRequest {
+  // Sign-in id.
+  string login_id = 1;
 }

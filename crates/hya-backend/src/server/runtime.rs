@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tower::{Layer as _, ServiceExt as _};
 
+use crate::app::config::user_settings::SettingsContext;
 use crate::app::{PersistentAgentModelControl, ProviderManager};
 use crate::bundle_tooling::admin::BundleManager;
 use crate::core_kernel::CoreError;
@@ -1414,6 +1415,9 @@ pub struct ServerState {
     pub(crate) permission_requests: pending::PermissionRequests,
     pub(crate) question_requests: pending::QuestionRequests,
     pub(crate) config: Arc<RwLock<Value>>,
+    pub(crate) user_settings: Arc<OnceLock<SettingsContext>>,
+    /// `config.toml` was edited through `/v2/settings` since start.
+    pub(crate) settings_edited: Arc<AtomicBool>,
     pub(crate) mcp_control: Arc<dyn McpControl>,
     pub(crate) agent_model_control: Option<Arc<PersistentAgentModelControl>>,
     pub(crate) permissions_control: Option<Arc<dyn PermissionsControl>>,
@@ -1506,6 +1510,8 @@ impl AppState {
                 permission_requests: pending::PermissionRequests::new(store),
                 question_requests: pending::QuestionRequests::new(),
                 config: Arc::new(RwLock::new(json!({}))),
+                user_settings: Arc::default(),
+                settings_edited: Arc::new(AtomicBool::new(false)),
                 mcp_control: Arc::new(EmptyMcpControl),
                 agent_model_control: None,
                 permissions_control: None,
@@ -1587,6 +1593,7 @@ impl AppStateBuilder {
         pub fn with_relay_host(r: RelayHost) => relay = r;
         pub fn with_scratch_root(r: impl Into<PathBuf>) => scratch_root = Some(r.into());
         pub fn with_ephemeral_grace(g: EphemeralGrace) => ephemeral_grace = g;
+        pub(crate) fn with_user_settings(ctx: SettingsContext) => user_settings = Arc::new(OnceLock::from(ctx));
         pub(crate) fn with_pure_guidance(p: bool) => pure_guidance = p;
         pub(crate) fn with_default_agent(a: Option<String>) => default_agent = Arc::new(Mutex::new(a));
         pub fn with_mcp_control(c: Arc<dyn McpControl>) => mcp_control = c;

@@ -99,7 +99,7 @@ export const newestTopLevelSession = (sessions: readonly SessionInfo[], projectI
 export const forkHeadId = "__head__", revertIndicatorId = "revert-pending"
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`
 export function revertSummary(files: readonly RevertedFile[] | undefined, { undone, workdir }: { undone: boolean; workdir: string }): string {
-  const head = undone ? "Restored" : "Reverted", rows = files ?? []; if (!rows.length) return `${head} · no file changes`
+  const head = undone ? "Restored" : "Reverted", rows = files ?? []; if (!rows.length) return head
   const root = workdir.replace(/\/+$/, ""), rel = (p: string) => root && p.startsWith(`${root}/`) ? p.slice(root.length + 1) : p, c = (a: string) => rows.filter((f) => f.action === a).length
   return [head, c("restored") ? `${plural(c("restored"), "file")} restored` : "", c("deleted") ? `${c("deleted")} deleted` : "", c("unchanged") ? `${c("unchanged")} unchanged` : "", ...["skipped", "failed"].flatMap((a) => rows.filter((r) => r.action === a).map((f) => `${a} ${rel(f.path)}${f.reason ? ` (${f.reason})` : ""}`))].filter(Boolean).join(" · ")
 }

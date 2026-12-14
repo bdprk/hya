@@ -432,13 +432,15 @@ async fn deadlines_cancellation_and_quickjs_limits() {
 
     let mut mem_f = Fixture::new(false);
     mem_f.tool.config.memory_limit_bytes = 2 * 1024 * 1024;
-    mem_f.tool.config.max_stack_bytes = 64 * 1024;
+    // Exercise the heap and stack limits separately. On Darwin a debug
+    // QuickJS build can exhaust a 64 KiB stack before the first text call.
     let oom = failure(
         mem_f
             .script("text('ok'); let a=[]; while(true) a.push('x'.repeat(4096));")
             .await,
     );
     contains(&oom, "ok");
+    mem_f.tool.config.max_stack_bytes = 64 * 1024;
     let stk = failure(mem_f.script("function r(){return r()+1;} r();").await);
     contains(&stk, "Script error:");
 }

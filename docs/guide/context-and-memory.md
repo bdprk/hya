@@ -66,12 +66,6 @@ You don't need to throw away a session when the `ctx` bar fills up. Whenever a c
 2. **Provider-native folding:** If usage is still above 80% and your provider supports native context folding (such as OpenAI Responses or Grok Build), Hya lets the provider fold older turns seamlessly.
 3. **Structured summary + verbatim memory:** Otherwise, Hya folds completed work and touched file paths into a structured summary while **keeping your most recent prompts and the active `todo` list verbatim**—so your goals and constraints never drift. Hya keeps the newest prompts that fit within the user-message section's 48,000-character limit, which includes headings, separators, and the omission notice. A prompt longer than 8,000 characters keeps its start and end. Every raw message and tool call remains saved in your local session log.
 
-With `token_accounting = "auto"` or `"provider"`, Hya keeps the latest provider
-measurement for the active context when it checks whether shelving freed enough
-space. It subtracts the estimated reduction in transcript size. A status update
-alone frees no space. A fold starts a new context and clears the old measurement.
-The `"estimate"` mode uses local counts throughout.
-
 The TUI status area shows **Compacting context…** while automatic or manual compaction runs.
 
 ## Refused replies leave model context

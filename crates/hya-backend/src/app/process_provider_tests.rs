@@ -67,6 +67,9 @@ for line in sys.stdin:
         if cred:
             assert params["kind"] == "claude-sdk"
         hdrs = params.get("headers") or {}
+        if params.get("provider_id") == "relay" and cred:
+            assert params["base_url"] == "https://account.example/v1"
+            assert hdrs.get("x-account") == "active" and hdrs.get("x-provider") == "current"
         if hdrs.get("x-test-mode") == "auth_required":
             send({"jsonrpc": "2.0", "id": req_id, "result": {"auth": "auth_required", "models": []}})
         elif cred is None:
@@ -271,6 +274,8 @@ assets:
     };
     let kinds = load_from_active(&active).await.unwrap();
     assert!(kinds.protocol("mock-proc").is_some());
+    // "Add provider" names the bundle that registered the kind.
+    assert_eq!(kinds.source("mock-proc"), Some("hya/provider-anthropic"));
     assert!(kinds.protocol("claude-sdk").is_some());
     let pk = kinds.process_provider("claude-sdk").unwrap();
     assert_eq!(pk.kind(), "mock-proc");
@@ -300,6 +305,7 @@ assets:
         "https://api.anthropic.com/v1",
         None,
         &BTreeMap::new(),
+        None,
     )
     .await;
     match sub {
@@ -312,11 +318,13 @@ assets:
         }
         _ => panic!("expected Discovered for subscription auth"),
     }
+    use crate::app::provider_control::SavedProviderKey;
     let probed = crate::app::config::probe_provider(
         "anthropic",
         "claude-sdk",
         "https://api.anthropic.com/v1",
-        Some("sk-good"),
+        SavedProviderKey::Set("sk-good"),
+        None,
         &kinds,
     )
     .await
@@ -332,6 +340,7 @@ assets:
             "https://api.anthropic.com/v1",
             Some(RouteCredential::new("sk-good", None)),
             &BTreeMap::new(),
+            None,
         )
         .await;
     assert!(matches!(
@@ -346,6 +355,7 @@ assets:
             "https://api.anthropic.com/v1",
             Some(RouteCredential::new("sk-bad", None)),
             &BTreeMap::new(),
+            None,
         )
         .await;
     assert!(matches!(api_bad, ProviderDiscoveryOutcome::AuthRejected));
@@ -356,6 +366,7 @@ assets:
             "https://api.anthropic.com/v1",
             None,
             &BTreeMap::from([("x-test-mode".into(), "auth_required".into())]),
+            None,
         )
         .await;
     assert!(matches!(auth_req, ProviderDiscoveryOutcome::AuthRequired));
@@ -503,6 +514,39 @@ assets:
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(saw_cancel, "expected provider/stream_cancel on stream drop");
+
+    // Preview with a retained key must resolve the active account just as
+    // normal discovery does, including the account's endpoint and headers.
+    std::fs::write(
+        env_dir.join("models.toml"),
+        "schema_version = 1\n[providers.relay]\nkind = 'mock-proc'\nbase_url = 'https://provider.example/v1/'\nheaders = { x-provider = 'current' }\n",
+    ).unwrap();
+    crate::app::auth::save_token_with_options(
+        "relay",
+        "sk-good",
+        crate::app::auth::SaveAccountOptions {
+            base_url: Some("https://account.example/v1".into()),
+            headers: BTreeMap::from([("x-account".into(), "active".into())]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (endpoint, model) in [
+        ("https://provider.example/v1", "claude-api-1"),
+        ("https://other.example/v1", "claude-sub-1"),
+    ] {
+        let preview = crate::app::config::probe_provider(
+            "relay",
+            "claude-sdk",
+            endpoint,
+            SavedProviderKey::Keep,
+            None,
+            &kinds,
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview.model_ids(), [model]);
+    }
 }
 
 #[tokio::test]
@@ -971,6 +1015,7 @@ assets:
                 "https://api.anthropic.com/v1",
                 Some(RouteCredential::new("sk-ant-test", None)),
                 &hdrs,
+                None,
             )
             .await
         }

@@ -74,7 +74,7 @@ async fn run_rewrite(
     transcript: Option<&RenderedTranscriptCache>,
     force: bool,
 ) -> Result<bool, ToolError> {
-    let (mut pressure, original) = measure(&cx, cx.projection, None, transcript).await?;
+    let mut pressure = measure(&cx, cx.projection, false, transcript).await?;
     if force {
         pressure = pressure.map(|p| Pressure { threshold: 0, ..p });
     }
@@ -106,7 +106,7 @@ async fn run_rewrite(
                 break;
             }
             let next = cx.log.projection(cx.session).await?;
-            (pressure, _) = measure(&cx, &next, Some(original), None).await?;
+            pressure = measure(&cx, &next, true, None).await?;
             reread = Some(next);
         }
     }
@@ -160,11 +160,11 @@ fn new_marker_tokens(before: &Projection, after: &Projection) -> usize {
 async fn measure(
     cx: &RewriteCtx<'_>,
     proj: &Projection,
-    original: Option<usize>,
+    stale: bool,
     transcript: Option<&RenderedTranscriptCache>,
-) -> Result<(Option<Pressure>, usize), ToolError> {
+) -> Result<Option<Pressure>, ToolError> {
     let Some(w) = cx.window.filter(|w| w.max_context > 0) else {
-        return Ok((None, 0));
+        return Ok(None);
     };
     let rendered;
     let msgs = match transcript {
@@ -181,27 +181,22 @@ async fn measure(
         acct.tokens_in_use_with_reasoning_policy(msgs, usage, replay)
             .tokens
     };
-    let count = match (original, acct.mode()) {
-        (Some(_), _) | (_, TokenAccountingMode::Estimate) => est,
-        (None, TokenAccountingMode::Auto) => in_use().max(est),
-        (None, TokenAccountingMode::Provider) => in_use(),
+    let count = match (stale, acct.mode()) {
+        (true, _) => est,
+        (false, TokenAccountingMode::Auto) => in_use().max(est),
+        _ => in_use(),
     };
     let mut used = count.saturating_add(cx.overhead_tokens) as u64;
-    if cx.token_accounting != TokenAccountingMode::Estimate
+    if !stale
+        && cx.token_accounting != TokenAccountingMode::Estimate
         && let Some(last) = last_round(proj)
     {
-        // A status update can change the log without freeing any context.
-        // Credit only the net shrinkage since the start of this rewrite pass.
-        let freed = original.unwrap_or(est).saturating_sub(est) as u64;
-        used = used.max(last.saturating_sub(freed));
+        used = used.max(last);
     }
-    Ok((
-        Some(Pressure {
-            used,
-            threshold: u64::from(w.max_context) * 80 / 100,
-        }),
-        est,
-    ))
+    Ok(Some(Pressure {
+        used,
+        threshold: u64::from(w.max_context) * 80 / 100,
+    }))
 }
 fn last_round(proj: &Projection) -> Option<u64> {
     let messages = compacted_messages(proj);
@@ -708,10 +703,6 @@ mod tests {
     use serde_json::json;
     use std::path::Path;
     use std::sync::Mutex;
-
-    async fn pressure_at(cx: &RewriteCtx<'_>, proj: &Projection) -> Pressure {
-        measure(cx, proj, None, None).await.unwrap().0.unwrap()
-    }
 
     struct MemLog(Mutex<Projection>);
     impl MemLog {
@@ -1596,7 +1587,7 @@ mod tests {
                     models: None,
                     todo_offered: false,
                 };
-                let pressure = pressure_at(&cx, &forked).await;
+                let pressure = measure(&cx, &forked, false, None).await.unwrap().unwrap();
                 assert_eq!(pressure.used, expected as u64);
                 assert!(!pressure.over());
                 assert!(recorded_pressure(&forked, Some(10_000)).is_none());
@@ -1760,7 +1751,7 @@ mod tests {
         assert_eq!(resends_folded, !full_compaction);
         let accounting = TokenAccounting::new(TokenAccountingMode::Provider);
         let usage = accounting.tokens_in_use(&messages, true);
-        let pressure = pressure_at(&cx, &forked).await;
+        let pressure = measure(&cx, &forked, false, None).await.unwrap().unwrap();
         if full_compaction {
             assert_eq!(usage.source, TokenSource::Provider);
             assert_eq!(pressure.used, 600);
@@ -1910,7 +1901,7 @@ mod tests {
                     .count()
             };
             assert_eq!(resent(&source_messages), 0);
-            let pressure = pressure_at(&cx, &forked).await;
+            let pressure = measure(&cx, &forked, false, None).await.unwrap().unwrap();
             assert!(
                 resent(&fork_messages) == 0 || pressure.over(),
                 "fork resends folded text below the compaction threshold: {pressure:?}"
@@ -1965,17 +1956,13 @@ mod tests {
                 models: Some(&summarizer),
                 todo_offered: false,
             };
-            let (initial, estimate) = measure(&cx, &proj, None, None).await.unwrap();
-            assert!(initial.unwrap().over());
-            // A log-only update and a small eviction leave the window over 80%.
-            for (removed, expected) in [(0, 8_500), (20, 8_480), (600, 7_900)] {
-                let (after, _) = measure(&cx, &proj, Some(estimate + removed), None)
+            assert!(
+                measure(&cx, &proj, false, None)
                     .await
-                    .unwrap();
-                let pressure = after.unwrap();
-                assert_eq!(pressure.used, expected);
-                assert_eq!(pressure.over(), expected > 8_000);
-            }
+                    .unwrap()
+                    .unwrap()
+                    .over()
+            );
             assert!(rewrite_now(cx, &[]).await.unwrap());
             let a3 = MessageId::new();
             log.push(Event::MessageStarted {
@@ -1991,7 +1978,7 @@ mod tests {
                 projection: &after,
                 ..cx
             };
-            let p = pressure_at(&cx, &after).await;
+            let p = measure(&cx, &after, false, None).await.unwrap().unwrap();
             assert!(
                 !p.over(),
                 "stale pre-compaction usage floors pressure: {p:?}"
@@ -2065,7 +2052,7 @@ mod tests {
                 todo_offered: false,
             };
             assert!(recorded_pressure(&after, Some(10_000)).is_none());
-            let pressure = pressure_at(&cx, &after).await;
+            let pressure = measure(&cx, &after, false, None).await.unwrap().unwrap();
             assert!(
                 !pressure.over(),
                 "pre-compaction usage survived: {pressure:?}"
@@ -2081,7 +2068,10 @@ mod tests {
                 cause: None,
             });
             let cancelled = log.snap();
-            let pressure = pressure_at(&cx, &cancelled).await;
+            let pressure = measure(&cx, &cancelled, false, None)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 (
                     recorded_pressure(&cancelled, Some(10_000)).map(|p| p.used),
@@ -2094,7 +2084,7 @@ mod tests {
             record_usage(5_000);
             let after = log.snap();
             let recorded = recorded_pressure(&after, Some(10_000)).unwrap();
-            let measured = pressure_at(&cx, &after).await;
+            let measured = measure(&cx, &after, false, None).await.unwrap().unwrap();
             assert_eq!(recorded.used, 5_000);
             assert_eq!(measured.used, recorded.used);
         }

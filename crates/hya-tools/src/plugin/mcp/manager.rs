@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -99,6 +99,8 @@ pub struct PreparedMcpServer {
     _client: McpClient,
     _guard: Option<ChildGuard>,
     tools: Vec<McpToolExport>,
+    /// Model-facing tool name -> tool name the server advertised.
+    source_names: HashMap<String, String>,
     resources: ResourceMap,
     instructions: Option<String>,
 }
@@ -128,6 +130,12 @@ impl PreparedMcpServer {
     #[must_use]
     pub fn tools_with_effects(&self) -> &[McpToolExport] {
         &self.tools
+    }
+    /// Tool name the server advertised for model-facing tool `name`, which may
+    /// be a shortened alias (see [`crate::plugin::mcp::bridge::namespaced_tool_name`]).
+    #[must_use]
+    pub fn source_tool_name(&self, name: &str) -> Option<&str> {
+        self.source_names.get(name).map(String::as_str)
     }
     #[must_use]
     pub fn instructions(&self) -> Option<&str> {
@@ -248,20 +256,31 @@ async fn prepare_phased(
         .map_err(at("tools/list"))?;
     let listed: ToolsListResult =
         serde_json::from_value(val).map_err(|e| at("tools/list")(McpError::Json(e.to_string())))?;
-    let tools = listed
-        .tools
-        .into_iter()
-        .filter_map(|t| {
-            let eff = t.effect_selector();
-            McpTool::try_new(&name, t, client.clone(), timeout).map(|t| (t, eff))
-        })
-        .collect();
+    let (mut tools, mut source_names) = (Vec::new(), HashMap::new());
+    for t in listed.tools {
+        let (eff, source) = (t.effect_selector(), t.name.clone());
+        let Some(tool) = McpTool::try_new(&name, t, client.clone(), timeout) else {
+            continue;
+        };
+        if source_names.contains_key(tool.name()) {
+            tracing::warn!(
+                server = %name,
+                tool = %source,
+                name = tool.name(),
+                "mcp: skipping tool whose model-facing name duplicates an earlier tool"
+            );
+            continue;
+        }
+        source_names.insert(tool.name().to_owned(), source);
+        tools.push((tool, eff));
+    }
     let resources = load_resources(&client, &name, timeout).await;
     Ok(PreparedMcpServer {
         name,
         _client: client,
         _guard: guard,
         tools,
+        source_names,
         resources,
         instructions,
     })
@@ -622,9 +641,106 @@ for line in sys.stdin:
         assert!(matches!(error.error, McpError::Timeout { .. }), "{error}");
     }
 
+    /// hya#491: tools whose `mcp__demo__{tool}` name exceeds 64 bytes get a
+    /// provider-safe alias, and calls still reach the advertised tool name.
+    async fn prepare_aliases_long_tool_names_and_routes_calls() {
+        use crate::tool::{
+            Mode, PermissionModel, PermissionPolicy, PermissionRuleSpec, ResolvedTool,
+            ToolPermission,
+        };
+
+        let long = |n: usize, tail: &str| format!("{}{tail}", "x".repeat(n - tail.len()));
+        let advertised = [
+            "ping".to_string(),
+            long(53, ""),
+            long(54, ""),
+            long(55, ""),
+            long(70, "a"),
+            long(70, "b"),
+        ];
+        let script = r#"
+import json, sys
+names = json.loads(sys.argv[1])
+for line in sys.stdin:
+    req = json.loads(line)
+    if "id" not in req:
+        continue
+    if req["method"] == "initialize":
+        result = {"capabilities": {"tools": {}}}
+    elif req["method"] == "tools/list":
+        result = {"tools": [{"name": n, "description": "d", "inputSchema": {"type": "object", "properties": {}}} for n in names]}
+    elif req["method"] == "tools/call":
+        result = {"content": [{"type": "text", "text": req["params"]["name"]}], "isError": False}
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc":"2.0", "id": req["id"], "result": result}), flush=True)
+"#;
+        let command = vec![
+            "python3".to_string(),
+            "-c".to_string(),
+            script.to_string(),
+            serde_json::to_string(&advertised).unwrap(),
+        ];
+        let server = prepare("demo".into(), server_config(command))
+            .await
+            .unwrap();
+        let tools = server.tools();
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        assert_eq!(names.len(), advertised.len(), "{names:?}");
+        assert_eq!(names[0], "mcp__demo__ping");
+        assert_eq!(names[1], format!("mcp__demo__{}", advertised[1]));
+        assert_eq!(names[1].len(), 64);
+        for (i, name) in names.iter().enumerate().skip(2) {
+            assert_eq!(name.len(), 64, "{name}");
+            assert!(name.starts_with("mcp__demo__xxx"), "{name}");
+            assert_ne!(*name, format!("mcp__demo__{}", advertised[i]));
+        }
+        let unique: std::collections::BTreeSet<_> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "{names:?}");
+        for (tool, source) in tools.iter().zip(&advertised) {
+            assert_eq!(server.source_tool_name(tool.name()), Some(source.as_str()));
+            let original = format!("mcp__demo__{source}");
+            let ctx = ctx_allowing_mcp(&original);
+            let inv = ResolvedTool::new(tool.clone(), ToolPermission::Mcp)
+                .invocation(&json!({}))
+                .unwrap();
+            for model in [PermissionModel::Default, PermissionModel::DontAsk] {
+                let plane = ctx.permission.with_invocation_model(model);
+                assert_eq!(
+                    plane.evaluate_invocation(&inv).mode,
+                    Mode::Allow,
+                    "{original} {model:?}"
+                );
+            }
+            let deny = PermissionPolicy::compile(PermissionRuleSpec {
+                allow: vec!["mcp__demo__*".into()],
+                deny: vec![original.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(
+                deny.evaluate_invocation(&inv, None).mode,
+                Mode::Deny,
+                "{original}"
+            );
+            let out = tool.execute(&ctx, json!({})).await.unwrap();
+            assert_eq!(out["output"], *source, "{}", tool.name());
+        }
+        // Permission rules match the original identity, not only the alias.
+        let aliased = &tools[2];
+        assert!(
+            aliased
+                .execute(&ctx_allowing_mcp("mcp__demo__ping"), json!({}))
+                .await
+                .is_err()
+        );
+        server.shutdown().await;
+    }
+
     #[tokio::test]
     async fn prepare_tools_resources_errors_and_shutdown() {
         prepare_exposes_callable_namespaced_tool().await;
+        prepare_aliases_long_tool_names_and_routes_calls().await;
         prepare_keeps_tools_when_resources_list_errors().await;
         prepare_returns_initialize_error().await;
         prepare_returns_tools_list_error().await;

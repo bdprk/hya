@@ -1793,6 +1793,19 @@ impl BundleSelection {
 }
 
 impl TurnBinding {
+    pub(crate) fn drivers_named<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a dyn NativeDriver)> {
+        self.snapshot
+            .sources
+            .iter()
+            .filter_map(move |(id, source)| {
+                let driver = source.owner.drivers().iter().find(|d| d.name() == name)?;
+                Some((id.configured_id.as_str(), driver.as_ref()))
+            })
+    }
+
     getters! {
         pub(crate) rewriters -> &[Arc<dyn Rewriter>] : snapshot.rewriters;
         pub(crate) post_write -> &PostWritePlane : snapshot.post_write;

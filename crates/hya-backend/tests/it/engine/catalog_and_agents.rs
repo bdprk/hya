@@ -2692,7 +2692,7 @@ async fn session_catalog_scope_apis_modes_invalidation_lru_and_ttl() {
         max_project_scopes: 2,
         idle_ttl: Duration::from_secs(3600),
     });
-    let key = |p: &Path| ScopeKey::Directory(p.to_path_buf());
+    let key = |p: &Path| ScopeKey::Directory(p.canonicalize().unwrap());
     let held = lru.bind_root_runtime(&x).await.unwrap();
     drop(lru.bind_root_runtime(&y).await.unwrap());
     drop(lru.bind_root_runtime(&z).await.unwrap());

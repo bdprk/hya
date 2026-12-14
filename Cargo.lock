@@ -1574,7 +1574,7 @@ dependencies = [
 
 [[package]]
 name = "hya-backend"
-version = "0.64.0"
+version = "0.64.1"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -1712,6 +1712,7 @@ dependencies = [
  "png",
  "prost",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "serde_norway",
