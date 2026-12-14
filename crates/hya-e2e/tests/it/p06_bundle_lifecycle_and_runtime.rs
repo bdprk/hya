@@ -1052,7 +1052,14 @@ apis:
     );
 }
 
-const MINI_AGENTS_LIB: &str = "libhya_mini_agents_example.so";
+#[path = "../../../../tests/fixtures/native_library.rs"]
+mod native_library;
+
+const MINI_AGENTS_LIB: &str = if cfg!(target_os = "macos") {
+    "libhya_mini_agents_example.dylib"
+} else {
+    "libhya_mini_agents_example.so"
+};
 
 /// Find the fixture beside the host or in its dependency directory.
 fn mini_agents_library() -> PathBuf {
@@ -1085,23 +1092,10 @@ fn pack_mini_agents(dir: &Path, library: &Path) -> PathBuf {
         std::fs::copy(example.join(file), src.join(file)).unwrap();
     }
     let staged_lib = src.join("native").join(MINI_AGENTS_LIB);
-    std::fs::copy(library, &staged_lib).unwrap();
-    if staged_lib
-        .metadata()
-        .map(|m| m.len() > 4 * 1024 * 1024)
-        .unwrap_or(true)
+    if library.metadata().unwrap().len() <= 4 * 1024 * 1024
+        || native_library::strip(library, &staged_lib).is_err()
     {
-        let stripped = std::process::Command::new("strip")
-            .args(["--strip-unneeded"])
-            .arg(&staged_lib)
-            .status()
-            .is_ok_and(|s| s.success());
-        if !stripped {
-            let _ = std::process::Command::new("strip")
-                .args(["--strip-debug"])
-                .arg(&staged_lib)
-                .status();
-        }
+        std::fs::copy(library, &staged_lib).unwrap();
     }
     let package = dir.join("mini-agents.hyabundle");
     let bytes = write_public_package(&BundleSource::read_directory(&src).unwrap()).unwrap();

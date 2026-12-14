@@ -53,24 +53,11 @@ Because the todo list lives in durable session state rather than getting buried 
 
 ## Automatic compaction at 80%
 
-On routes that replay encrypted reasoning, the default `auto` accounting uses the
-provider's known reasoning token total once per assistant message. This avoids
-folding a turn early because its encrypted representation is large. Hya still
-counts visible metadata and tool results and sends the original reasoning items.
-Without a usable total, or with `token_accounting = "estimate"`, the local estimate
-includes the encrypted payload.
-
 You don't need to throw away a session when the `ctx` bar fills up. Whenever a conversation exceeds **80% of the effective context budget** (capped at 400K tokens by default so turns stay responsive and affordable), Hya automatically frees space in three steps, starting with the lightest touch:
 
 1. **Shelve old tool outputs:** Large file reads and test logs from earlier turns move into local `artifact://` storage and leave behind a short reference line. Your chat screen still shows the full output, and if Hya ever needs the exact lines again, it can read that `artifact://` link on demand. Often this alone brings context usage right back down.
 2. **Provider-native folding:** If usage is still above 80% and your provider supports native context folding (such as OpenAI Responses or Grok Build), Hya lets the provider fold older turns seamlessly.
 3. **Structured summary + verbatim memory:** Otherwise, Hya folds completed work and touched file paths into a structured summary while **keeping your most recent prompts and the active `todo` list verbatim**—so your goals and constraints never drift. Hya keeps the newest prompts that fit within the user-message section's 48,000-character limit, which includes headings, separators, and the omission notice. A prompt longer than 8,000 characters keeps its start and end. Every raw message and tool call remains saved in your local session log.
-
-With `token_accounting = "auto"` or `"provider"`, Hya keeps the latest provider
-measurement for the active context when it checks whether shelving freed enough
-space. It subtracts the estimated reduction in transcript size. A status update
-alone frees no space. A fold starts a new context and clears the old measurement.
-The `"estimate"` mode uses local counts throughout.
 
 The TUI status area shows **Compacting context…** while automatic or manual compaction runs.
 

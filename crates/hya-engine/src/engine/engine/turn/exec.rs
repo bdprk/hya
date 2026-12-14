@@ -42,7 +42,8 @@ use crate::engine::hooks::{
 use crate::engine::runtime_registry::CompiledResourceView;
 use crate::engine::store_bridge::{SessionStoreExt as _, ToolResultBatch};
 use crate::tool::effects::{
-    Candidate, EffectClass, EffectQuery, Exclusivity, ReportedEffects, ResourceKey, ToolCallEffects,
+    Candidate, EffectClass, EffectQuery, Exclusivity, ReportedEffects, ResourceKey,
+    ToolCallEffects, WriteTracking,
 };
 use crate::tool::permission_batch::{
     ApprovalGroupKey, BatchInvocation, CallApproval, CallConsent, GrantId, GroupedAsk,
@@ -1180,10 +1181,10 @@ impl TurnToolGate<'_> {
         let subs = Arc::new(th::Batch::default());
         let mut r_ef = BTreeMap::<usize, RunningFootprint>::new();
         let mut ready = Vec::with_capacity(cap);
-        let (mut failure, mut seen_gen) = (None, 0);
+        let (mut failure, mut seen_gen) = (None, Some(0));
         while !pending.is_empty() {
             let generation = env.fs_gen.load(Ordering::Relaxed);
-            if generation != seen_gen {
+            if Some(generation) != seen_gen {
                 // Earlier mutations can change the resolution of a queued path.
                 for slot in slots.iter_mut().flatten() {
                     if let Ok(p) = &mut slot.prepared
@@ -1202,36 +1203,37 @@ impl TurnToolGate<'_> {
                         fp.current = (fp.original.as_ref() != Some(&c)).then_some(c);
                     }
                 }
-                seen_gen = generation;
+                seen_gen = Some(generation);
             }
             if failure.is_none() && !cancel.is_cancelled() && !self.state.done {
-                let mut earlier = Vec::new();
+                // A later disjoint call may have started while an earlier
+                // call waited for approval. Check every running destination.
+                let mut dependencies = Vec::new();
+                for fp in r_ef.values() {
+                    dependencies.push(fp.original.clone());
+                    if let Some(c) = &fp.current {
+                        dependencies.push(Some(c.clone()));
+                    }
+                }
                 for &idx in &pending {
                     if r_ef.len() == cap {
                         break;
                     }
-                    let Some(slot) = &slots[idx] else {
-                        let fp = &r_ef[&idx];
-                        earlier.push(fp.original.clone());
-                        if let Some(c) = &fp.current {
-                            earlier.push(Some(c.clone()));
-                        }
-                        continue;
-                    };
+                    let Some(slot) = &slots[idx] else { continue };
                     let ef = slot.effects();
                     let blocked = slot.consent.is_none()
                         || (slot.consent.as_ref().is_some_and(Result::is_ok)
-                            && earlier
+                            && dependencies
                                 .iter()
                                 .any(|p| ToolCallEffects::waits_for_earlier(p.as_ref(), ef)));
                     if blocked {
-                        earlier.push(ef.cloned());
+                        dependencies.push(ef.cloned());
                         continue;
                     }
                     let slot = slots[idx]
                         .take()
                         .unwrap_or_else(|| unreachable!("ready call"));
-                    earlier.push(slot.effects().cloned());
+                    dependencies.push(slot.effects().cloned());
                     let input = slot.prepared.as_ref().ok().and_then(|p| {
                         let (r, _) = p.tool.as_ref().ok()?;
                         (r.has_declared_effects() || p.reported.is_some())
@@ -1267,7 +1269,10 @@ impl TurnToolGate<'_> {
                     Some(r) = poll_running(&subs, &mut running) => ready.push(r),
                     Some((idx, consent)) = parked.next(), if !cancel.is_cancelled() && !self.state.done => {
                         let slot = slots[idx].as_mut().unwrap_or_else(|| unreachable!("parked call"));
-                        if let Ok(p) = &mut slot.prepared { p.approval = None; }
+                        if let Ok(p) = &mut slot.prepared {
+                            p.approval = None;
+                            seen_gen = None;
+                        }
                         slot.consent = Some(consent);
                         continue;
                     }
@@ -1583,7 +1588,8 @@ impl TurnToolGate<'_> {
                                 }
                             }
                         }
-                        let (slot, cap) = match prepare_capture(
+                        let (slot, cap, queried) = match prepare_capture(
+                            &ctx.binding,
                             resolved,
                             &call.input,
                             &tctx,
@@ -1633,7 +1639,7 @@ impl TurnToolGate<'_> {
                                         resolved,
                                         &tctx,
                                         run_in,
-                                        effects.as_ref(),
+                                        queried.as_ref().or(effects.as_ref()),
                                         jobs,
                                         &execution,
                                         slot,
@@ -1675,7 +1681,7 @@ impl TurnToolGate<'_> {
             Err(e) if !ctx.cancel.is_cancelled() => Err(e),
             _ => result,
         };
-        execution.take_secondary(&mut fcap).await;
+        execution.finish_capture(&mut fcap, effects.as_ref()).await;
         let overloaded = matches!(&result, Err(ToolError::Overloaded(_)))
             || nested_overload.load(Ordering::Relaxed);
         if ran_mutating {
@@ -2019,20 +2025,37 @@ async fn drive_while<T, O>(
 }
 
 pub(crate) async fn prepare_capture(
+    binding: &TurnBinding,
     resolved: &ResolvedTool,
     input: &Value,
     ctx: &ToolCtx,
     reported: Option<&ReportedEffects>,
-) -> Result<(Option<OwnedSemaphorePermit>, FileCapture), ToolError> {
+) -> Result<
+    (
+        Option<OwnedSemaphorePermit>,
+        FileCapture,
+        Option<ToolCallEffects>,
+    ),
+    ToolError,
+> {
     let slot = th::acquire_bundle_slot(resolved.bundle_slots.as_ref(), &ctx.cancel).await?;
-    let mut cap = FileCapture::before(resolved.tool.name(), input, &ctx.workdir).await;
-    if let Some(rep) = reported {
-        capture_reported_writes(&mut cap, ctx, &rep.writes).await;
+    // A link may have moved while the call waited for approval or a bundle slot.
+    // Use the same current targets for the snapshot and the tool's reservations.
+    let queried = reported.map(|rep| call_effects(binding, resolved, input, Some(rep)));
+    let mut cap = FileCapture::before_with_effects(
+        resolved.tool.name(),
+        input,
+        &ctx.workdir,
+        queried.as_ref(),
+    )
+    .await;
+    if let Some(effects) = &queried {
+        capture_reported_writes(&mut cap, ctx, effects).await;
     }
-    Ok((slot, cap))
+    Ok((slot, cap, queried))
 }
 
-pub(crate) fn call_effects(
+fn call_effects(
     b: &TurnBinding,
     r: &ResolvedTool,
     input: &Value,
@@ -2054,11 +2077,20 @@ pub(crate) fn call_effects(
             if r.permission == crate::tool::ToolPermission::Task {
                 (eff.barrier, eff.exclusivity) = (true, Exclusivity::Exclusive);
             }
+            eff.write_tracking = r.tool.write_tracking(&eff);
             eff
         }
     };
     if r.tool.ends_turn() {
         (ef.barrier, ef.exclusivity) = (true, Exclusivity::Exclusive);
+    }
+    // A normalizer can restore the original bytes before a concurrent process
+    // writes. Reading the file afterward cannot identify which call changed it.
+    if ef.write_tracking == WriteTracking::Changed
+        && r.tool.name() == "edit"
+        && !b.post_write().is_empty()
+    {
+        ef.write_tracking = WriteTracking::Opened;
     }
     ef
 }
@@ -2068,11 +2100,19 @@ pub(crate) struct ExecutionContext {
     raw_input: Option<Arc<str>>,
     pub(crate) notices: Arc<OnceLock<Notices>>,
     secondary: Arc<Mutex<FileCapture>>,
+    written: Arc<std::sync::Mutex<th::WrittenFiles>>,
 }
 
 impl ExecutionContext {
-    pub(crate) async fn take_secondary(&self, cap: &mut FileCapture) {
+    pub(crate) async fn finish_capture(
+        &self,
+        cap: &mut FileCapture,
+        effects: Option<&ToolCallEffects>,
+    ) {
         cap.merge_writes(std::mem::take(&mut *self.secondary.lock().await));
+        if effects.is_some_and(|ef| ef.write_tracking != WriteTracking::Untracked) {
+            cap.retain_writes(std::mem::take(&mut *lock(&self.written)));
+        }
     }
 }
 
@@ -2083,21 +2123,25 @@ fn resolved_writes<'a>(wd: &'a Path, targets: &'a [String]) -> impl Iterator<Ite
         .filter_map(|t| project_scope::resolve_path(&tpath::resolve_file(wd, t)).ok())
 }
 
-async fn capture_reported_writes(cap: &mut FileCapture, ctx: &ToolCtx, targets: &[String]) {
-    if targets.is_empty() {
+async fn capture_reported_writes(cap: &mut FileCapture, ctx: &ToolCtx, effects: &ToolCallEffects) {
+    if effects.write_set.is_empty() {
         return;
     }
     let ws = ProjectScope::for_ctx(ctx);
-    for path in resolved_writes(&ctx.workdir, targets) {
+    for target in &effects.write_set {
+        let ResourceKey::Path(resource) = target else {
+            continue;
+        };
+        let path = resource.path();
         let res = Resource::Path(path.to_string_lossy().into_owned());
-        if ws.contains(&path)
+        if ws.contains(path)
             && ctx
                 .permission
                 .check_non_interactive(Action::Edit, &res, None)
                 .await
                 .is_ok()
         {
-            cap.add_paths([path]).await;
+            cap.add_paths([path.to_path_buf()]).await;
         }
     }
 }
@@ -2143,6 +2187,7 @@ pub(crate) async fn execute_body(
     let meta = th::Metadata {
         raw_input: exec.raw_input.clone(),
         notices: exec.notices.clone(),
+        written: exec.written.clone(),
         bundle_slot: std::sync::Mutex::new(slot),
         extend,
         message: tc.message,

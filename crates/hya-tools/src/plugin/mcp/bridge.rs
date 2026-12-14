@@ -5,6 +5,7 @@ use crate::tool::{Action, Resource, Tool, ToolCtx, ToolError};
 use futures::future::BoxFuture;
 use hya_native_v3_wire::domain::{ToolName, ToolSchema};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::plugin::mcp::client::McpClient;
 use crate::plugin::mcp::protocol::{ToolCallResult, ToolInfo};
@@ -14,6 +15,8 @@ const MAX_RESOURCE_BLOB_BYTES: usize = 10 * 1024 * 1024;
 pub struct McpTool {
     client: McpClient,
     tool: String,
+    /// Unaliased `mcp__{server}__{tool}` identity checked by permission rules.
+    permission_name: String,
     schema: ToolSchema,
     timeout: Duration,
 }
@@ -28,7 +31,17 @@ impl McpTool {
         if info.input_schema.get("type").and_then(Value::as_str) != Some("object") {
             return None;
         }
-        let name = ToolName::new(namespaced_tool_name(server, &info.name)?);
+        let Some(name) = namespaced_tool_name(server, &info.name) else {
+            tracing::warn!(
+                server,
+                tool = %info.name,
+                "mcp: skipping tool whose name cannot form a provider-safe tool name; \
+                 use only ASCII letters, digits, `_` and `-`, or shorten the server name"
+            );
+            return None;
+        };
+        let permission_name = format!("mcp__{server}__{}", info.name);
+        let name = ToolName::new(name);
         let schema = ToolSchema {
             name,
             description: info.description,
@@ -38,6 +51,7 @@ impl McpTool {
         Some(Arc::new(Self {
             client,
             tool: info.name,
+            permission_name,
             schema,
             timeout,
         }))
@@ -53,14 +67,57 @@ fn valid_token(s: &str) -> bool {
 pub fn valid_server_name(name: &str) -> bool {
     valid_token(name) && !name.contains("__")
 }
+/// Longest tool name every supported model provider accepts.
+const MAX_TOOL_NAME_LEN: usize = 64;
+const ALIAS_HASH_LEN: usize = 10;
+
+/// Model-facing name of MCP tool `tool` on `server`: `mcp__{server}__{tool}`.
+///
+/// When that exceeds [`MAX_TOOL_NAME_LEN`], the tool part is shortened to
+/// `{head}_{hash}` (using `-` after a trailing `_`). The hash is a SHA-256
+/// prefix of the full server/tool identity. The alias keeps the
+/// `mcp__{server}__` prefix, is stable across restarts, and differs for
+/// long names that share a prefix. Returns `None`
+/// for invalid tokens or a server name too long to leave room for an alias.
 #[must_use]
 pub fn namespaced_tool_name(server: &str, tool: &str) -> Option<String> {
-    (valid_token(server) && valid_token(tool)).then(|| format!("mcp__{server}__{tool}"))
+    if !(valid_token(server) && valid_token(tool)) {
+        return None;
+    }
+    let full = format!("mcp__{server}__{tool}");
+    if full.len() <= MAX_TOOL_NAME_LEN {
+        return Some(full);
+    }
+    let prefix_len = full.len() - tool.len();
+    let head = MAX_TOOL_NAME_LEN.checked_sub(prefix_len + 1 + ALIAS_HASH_LEN)?;
+    if head == 0 {
+        return None;
+    }
+    let digest = Sha256::new()
+        .chain_update(b"hya:mcp-tool-alias:v1\0")
+        .chain_update(server.as_bytes())
+        .chain_update(b"\0")
+        .chain_update(tool.as_bytes())
+        .finalize();
+    let hash: String = digest
+        .iter()
+        .flat_map(|b| [b >> 4, b & 0xf])
+        .take(ALIAS_HASH_LEN)
+        .map(|n| char::from_digit(u32::from(n), 16).unwrap_or('0'))
+        .collect();
+    // `tool` is ASCII (checked by `valid_token`), so any byte index is a char boundary.
+    let head = &tool[..head];
+    // The registry reserves `__` for namespace boundaries.
+    let separator = if head.ends_with('_') { '-' } else { '_' };
+    Some(format!("{}{head}{separator}{hash}", &full[..prefix_len]))
 }
 
 impl Tool for McpTool {
     fn name(&self) -> &str {
         self.schema.name.as_str()
+    }
+    fn mcp_permission_name(&self) -> &str {
+        &self.permission_name
     }
     fn schema(&self) -> ToolSchema {
         self.schema.clone()
@@ -72,7 +129,7 @@ impl Tool for McpTool {
     ) -> BoxFuture<'a, Result<Value, ToolError>> {
         Box::pin(async move {
             ctx.permission
-                .assert(Action::Mcp, Resource::Command(self.name().into()))
+                .assert(Action::Mcp, Resource::Command(self.permission_name.clone()))
                 .await?;
             let val = self
                 .client
@@ -287,6 +344,36 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn namespaced_tool_name_aliases_names_over_provider_limit() {
+        let name = |n: usize| namespaced_tool_name("demo", &"x".repeat(n)).unwrap();
+        // `mcp__demo__` is 11 bytes: 53 fits exactly, 54 and up are aliased.
+        assert_eq!(name(53), format!("mcp__demo__{}", "x".repeat(53)));
+        for n in [54, 55, 200] {
+            let alias = name(n);
+            assert_eq!(alias.len(), MAX_TOOL_NAME_LEN, "{alias}");
+            assert!(alias.starts_with("mcp__demo__xxx"), "{alias}");
+            assert_eq!(alias, name(n), "alias must be stable");
+        }
+        assert_ne!(name(54), name(55));
+        let boundary = format!("{}_list_entries", "x".repeat(41));
+        let alias = namespaced_tool_name("demo", &boundary).unwrap();
+        assert_eq!(alias.len(), MAX_TOOL_NAME_LEN);
+        assert_eq!(alias.split("__").count(), 3, "{alias}");
+        // Long names sharing their whole visible head still get distinct aliases.
+        let shared = "y".repeat(80);
+        let a = namespaced_tool_name("demo", &format!("{shared}_alpha")).unwrap();
+        let b = namespaced_tool_name("demo", &format!("{shared}_beta")).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a[..a.len() - 10], b[..b.len() - 10]);
+        // Aliases stay within the model-name charset.
+        assert!(a.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
+        // A server name leaving no room for an alias, or an invalid token, is rejected.
+        assert!(namespaced_tool_name(&"s".repeat(46), &"t".repeat(20)).is_none());
+        assert!(namespaced_tool_name(&"s".repeat(45), &"t".repeat(20)).is_some());
+        assert!(namespaced_tool_name("demo", "bad.name").is_none());
     }
 
     #[tokio::test]

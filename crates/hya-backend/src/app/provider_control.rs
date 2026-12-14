@@ -42,6 +42,8 @@ pub(crate) struct ProviderSettings {
     pub(crate) id: String,
     pub(crate) kind: String,
     pub(crate) base_url: String,
+    /// Configured proxy with credentials redacted; empty when unset.
+    pub(crate) proxy: String,
     pub(crate) key_source: ProviderKeySource,
 }
 pub(crate) struct ProviderChange {
@@ -53,8 +55,10 @@ pub struct ProviderManager {
     engine: Arc<SessionEngine>,
     kinds: Arc<ArcSwap<ProviderKinds>>,
     lock: Arc<tokio::sync::Mutex<Option<ModelsRev>>>,
+    logins: Arc<crate::app::provider_login::ProviderLogins>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum SavedProviderKey<'a> {
     Keep,
     Set(&'a str),
@@ -90,12 +94,14 @@ fn edit_err(e: CE) -> ApiError {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn persist_provider_upsert(
     cfg_path: &Path,
     id: &str,
     kind: &str,
     url: &str,
     key: SavedProviderKey<'_>,
+    proxy: Option<&str>,
     disc: Option<&config::DiscoveryResult>,
     kinds: &ProviderKinds,
 ) -> Result<(), CE> {
@@ -105,8 +111,11 @@ pub(crate) async fn persist_provider_upsert(
     if kinds.protocol(kind).is_none() {
         return Err(CE::Invalid(config::unknown_kind(kind, kinds)));
     }
-    config::validate_base_url(url).map_err(CE::Invalid)?;
-    config::upsert_provider_entry(cfg_path, id, kind, url)?;
+    config::require_endpoint(kinds, id, kind, url).map_err(CE::Invalid)?;
+    // Checked here for a message that names the provider; models.toml
+    // validation would reject it too, but only after the entry is built.
+    config::validated_proxy(id, proxy).map_err(|e| CE::Invalid(format!("{e:#}")))?;
+    config::upsert_provider_entry(cfg_path, id, kind, url, proxy, kinds)?;
     match key {
         SavedProviderKey::Keep => {}
         SavedProviderKey::Set(k) => {
@@ -129,7 +138,13 @@ impl ProviderManager {
             engine,
             kinds: Arc::new(ArcSwap::from(kinds)),
             lock: Arc::new(tokio::sync::Mutex::new(ModelsRev::read().ok())),
+            logins: Arc::default(),
         }
+    }
+
+    /// The interactive sign-ins this server runs for its clients.
+    pub(crate) fn logins(&self) -> &crate::app::provider_login::ProviderLogins {
+        &self.logins
     }
 
     pub(crate) fn shared_kinds(&self) -> Arc<ArcSwap<ProviderKinds>> {
@@ -180,6 +195,10 @@ impl ProviderManager {
             return Ok(false);
         }
         let _g = self.lock.lock().await;
+        config::update_pending(&mut pending)?;
+        if pending.is_empty() {
+            return Ok(false);
+        }
         let kinds = self.kinds.load_full();
         for e in &mut pending {
             e.kinds = Arc::clone(&kinds);
@@ -264,6 +283,7 @@ impl ProviderManager {
                     id: p.id,
                     kind: p.kind,
                     base_url: p.base_url,
+                    proxy: p.proxy,
                     key_source,
                 })
             })
@@ -303,6 +323,7 @@ impl ProviderManager {
         kind: &str,
         url: &str,
         key: Option<&str>,
+        proxy: Option<&str>,
     ) -> ApiRes<ProviderChange> {
         let _g = self.lock.lock().await;
         let saved = key.map_or(SavedProviderKey::Keep, SavedProviderKey::Set);
@@ -312,6 +333,7 @@ impl ProviderManager {
             kind,
             url,
             saved,
+            proxy,
             None,
             &self.kinds.load_full(),
         )
@@ -319,6 +341,22 @@ impl ProviderManager {
         self.engine.invalidate_catalog_inputs();
         res.map_err(edit_err)?;
         self.rebuild(id, DM::ProviderUpsert).await
+    }
+
+    /// Removes a provider's `models.toml` entry, saved credentials and
+    /// cached models, then rebuilds it live (a preset id may stay served
+    /// from its defaults). Returns whether the entry existed and the
+    /// `config.toml` keys that still name its models.
+    ///
+    /// * `id` - provider id.
+    pub(crate) async fn remove_provider(&self, id: &str) -> ApiRes<(bool, Vec<String>)> {
+        let _g = self.lock.lock().await;
+        let removed =
+            config::remove_provider_entry(&config::active_config_path(), id).map_err(edit_err)?;
+        self.engine.invalidate_catalog_inputs();
+        self.rebuild(id, DM::Never).await?;
+        let references = config::provider_model_references(id).map_err(fail)?;
+        Ok((removed, references))
     }
 
     pub(crate) async fn refresh_provider(&self, id: &str) -> ApiRes<ProviderChange> {

@@ -25,7 +25,7 @@ pub(super) struct ActiveTurn {
     pub(super) message: Option<MessageId>,
     pub(super) answers_prompt: bool,
     message_lock: Arc<tokio::sync::Mutex<()>>,
-    binding: Option<TurnBinding>,
+    pub(super) binding: Option<TurnBinding>,
     _bundle_work: super::bundle_sessions::BundleWork,
 }
 

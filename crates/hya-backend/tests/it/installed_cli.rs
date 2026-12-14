@@ -15,7 +15,14 @@ use crate::common::{
     combined_text, hya_bin,
 };
 
-const LIB: &str = "libhya_cli_driver_example.so";
+#[path = "../../../../tests/fixtures/native_library.rs"]
+mod native_library;
+
+const LIB: &str = if cfg!(target_os = "macos") {
+    "libhya_cli_driver_example.dylib"
+} else {
+    "libhya_cli_driver_example.so"
+};
 
 /// Cargo emits the fixture beside the host or in its dependency directory.
 fn example_library() -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -52,14 +59,7 @@ fn stripped_example_bytes() -> Result<&'static [u8], Box<dyn std::error::Error>>
         }
         let scratch = Scratch::new("installed-cli-strip-cache").expect("strip scratch");
         let out = scratch.0.join(LIB);
-        let strip = Command::new("strip")
-            .arg("--strip-unneeded")
-            .arg("-o")
-            .arg(&out)
-            .arg(&lib)
-            .output()
-            .expect("spawn strip");
-        assert_success("strip native library", &strip);
+        native_library::strip(&lib, &out).expect("strip native library");
         std::fs::read(&out).expect("read stripped cdylib")
     }))
 }
@@ -239,7 +239,12 @@ fn native_cli_commands_read_the_executing_hosts_runtime_context() -> TestResult 
         "description = \"Bot profile\"\n",
     )?;
     let config_file = config_dir.join("config.toml");
-    let alt = Path::new(OsStr::from_bytes(b"alternate-\xff/config-\xff.toml"));
+    // APFS rejects invalid UTF-8. Still check exact path bytes with multibyte names.
+    let alt = if cfg!(target_os = "macos") {
+        Path::new("alternate-例/config-例.toml")
+    } else {
+        Path::new(OsStr::from_bytes(b"alternate-\xff/config-\xff.toml"))
+    };
     let alt_file = scratch.0.join(alt);
     std::fs::create_dir(alt_file.parent().expect("alternate config directory"))?;
     let mut alt_eq = std::ffi::OsString::from("--config=");

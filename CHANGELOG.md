@@ -1,14 +1,15 @@
-# 0.64.0
+# 0.64.1
 
-Adds zero-overhead online hot-reload across `.hyabundle` packages, server configuration and components, local binary rebuilds, and prebuilt `hya update` releases — with strict session and subagent generation pinning so running sessions never drop or drift.
-
-## Features
-
-- **Online `.hyabundle` hot-reload and session generation pinning (#429).** Wait-free `ArcSwap<RuntimeGeneration>` snapshots and per-session `StatefulReducer` pinning let installing, upgrading, enabling, disabling, or removing bundles (Native ABI v3 `cdylib`, JS/process tools, skills, slash commands, agents, hooks, and TUI extensions) take effect live with zero restart. Running sessions and subagents they spawn after an update stay pinned to their old generation until `/reload` or interrupt-and-restart, while new sessions immediately bind the latest generation.
-- **Live server component reload and cross-binary `SCM_RIGHTS` self-upgrade (#429).** Tier 1 `hya server reload` (`POST /v2/server:reload`, `SIGUSR1`, and event-driven file watchers on `config.toml`, `models.toml`, `permissions.toml`, `[mcp.*]`, and `bundles.db`) validates atomically before publishing. Tier 2 `hya server upgrade` transfers listening sockets over `SCM_RIGHTS` on the same port and hands single-writer SQLite ownership to the successor while draining predecessors forward `event_log` writes over a dedicated Unix socket, supporting star-topology chained multi-generation upgrades and WAL truncation on handoff and drain.
-- **Zero-downtime prebuilt `hya update`, immutable release store, and hot rollback (#430).** Installs releases into immutable `<prefix>/lib/hya/releases/<ver>-<sha>/` directories with shared `runtimes/`, atomic `current`/`previous` symlinks, kernel `flock` `.lease` garbage collection, and automatic migration of flat installs. Signs `release-manifest.json` with content-digest frontend build IDs; splits `update-preflight` into lock-free `--plan` and short CAS `--commit`/`--rollback` with `UpdateFreeze` watcher fencing, `--bundles=profile|compat|all|none` co-upgrades, `MigrationCompat` (`OnlineAdditive` vs `BreakingRequiresDrain`) SQLite gates, and `hya update --rollback` reverse Tier 2 hot-rollback.
-- **Full-stack TUI, WebUI, and `/update` hot-swap (#429, #430).** Session-isolated TUI extensions and catalogs, `drainUrl` control routing and silent `handoff` stream switching, `/reload [--force | server [--binary] | tui]`, `/update [check | apply | rollback]` with live `UpdateProgress` streaming, in-place CLI supervisor `execv` upgrade on TUI exit-75, and generic `SIGHUP` static-asset reload in `hya-tui-web`.
+Hya now accepts long MCP tool names and can run independent shell and file operations in parallel. This release also adds APIs for settings, provider sign-in, and bundle management.
 
 ## Fixes
 
-- **Native ABI v3 runtime socket hygiene (#429).** Keeps Tokio's Unix signal driver out of `RTLD_NODELETE` native bundle runtimes (enforced by `xtask` `repo_rules`) and deduplicates catalog scope file watches so repeated native `.so` hot-reloads leak zero file descriptors.
+- **Long MCP tool names (#492).** A tool that exceeds the 64-byte provider limit now gets a stable alias. Calls, permission checks, and exposure settings still use the original tool name. A long name no longer blocks unrelated prompts.
+- **Tool scheduling and undo (#433).** Independent tools can run concurrently while conflicting operations stay ordered. Undo preserves background writes, and virtual edits no longer capture unrelated local files. Child tool events remain visible during replay.
+- **Workspace tracking and shell cleanup (#427).** macOS uses kqueue to track workspace changes and cleans up shell processes more reliably. Linux avoids repeated watcher retries when the temporary directory is inside the workspace.
+
+## Features
+
+- **Settings and providers (#426, #428).** Clients can read and edit user settings, see which values are overridden, start provider sign-in sessions, remove providers, and configure a proxy per provider.
+- **Bundle management (#434).** Clients can manage bundle registries, list provider types contributed by bundles, and update several bundles in one batch.
+- **Workspace revisions (#431).** Native ABI v3 bundles can supply a `hya.workspace.v1` driver for workspace state, undo, and redo. Local sessions continue to use file snapshots.

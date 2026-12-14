@@ -44,6 +44,9 @@ fn prepared() -> &'static PreparedCatalog {
     CATALOG.get_or_init(|| prepare_host_peer(1))
 }
 
+#[path = "../../../../tests/fixtures/native_library.rs"]
+pub(super) mod native_library;
+
 fn host_peer_library_bytes() -> &'static [u8] {
     static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
     BYTES.get_or_init(|| {
@@ -60,13 +63,8 @@ fn host_peer_library_bytes() -> &'static [u8] {
             .find(|p| p.is_file())
             .unwrap();
         let tmp = tempfile::tempdir().unwrap();
-        let out = tmp.path().join("stripped_host_peer.so");
-        let stripped = std::process::Command::new("strip")
-            .args(["--strip-unneeded", "-o"])
-            .arg(&out)
-            .arg(&path)
-            .status()
-            .is_ok_and(|s| s.success());
+        let out = tmp.path().join(path.file_name().unwrap());
+        let stripped = native_library::strip(&path, &out).is_ok();
         std::fs::read(if stripped { &out } else { &path }).unwrap()
     })
 }
@@ -622,8 +620,24 @@ async fn failed_native_catalog_binds_cache_failure_until_explicit_refresh() {
     assert!(!Arc::ptr_eq(&failed, &refresh.base_catalogs()));
 }
 
+// A cold descriptor cache loads the peer eagerly, so there is no deferred START.
+// Hold StableEnvGuard from priming through refresh because HYA_HOME selects the cache.
+async fn cache_host_peer_descriptor(catalog: &PreparedCatalog) {
+    let bundle = &catalog.bundles()[0];
+    if Negotiated::try_load_cached(bundle, false)
+        .unwrap()
+        .is_none()
+    {
+        let primed = Negotiated::load(bundle, false).unwrap();
+        if let Some(raw) = primed.loaded.get_if_loaded() {
+            raw.shutdown().await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn pinned_native_turn_does_not_keep_intermediate_generations_alive() {
+    let _env = crate::app::test_env::StableEnvGuard::new();
     let f = Fixture::build_without_direct_load().await;
     let path = f._dir.path().join("registry.sqlite3");
     let registry = BundleRegistry::connect(path.to_str().unwrap())
@@ -651,17 +665,7 @@ async fn pinned_native_turn_does_not_keep_intermediate_generations_alive() {
     let mut previous = None;
     for revision in 2..=6 {
         let catalog = prepare_host_peer(revision);
-        // Seed the native descriptor cache so `with_defer_cached_services(true)`
-        // always takes the lazy deferred-START path even on a cold runner cache.
-        if Negotiated::try_load_cached(&catalog.bundles()[0], false)
-            .unwrap()
-            .is_none()
-        {
-            let primed = Negotiated::load(&catalog.bundles()[0], false).unwrap();
-            if let Some(raw) = primed.loaded.get_if_loaded() {
-                raw.shutdown().await;
-            }
-        }
+        cache_host_peer_descriptor(&catalog).await;
         registry.uninstall(ID).await.unwrap();
         install_host_peer(&registry, &catalog, revision).await;
         // Leave the deferred START queue unconsumed across publication.
@@ -690,6 +694,8 @@ async fn pinned_native_turn_does_not_keep_intermediate_generations_alive() {
 
 #[tokio::test]
 async fn deferred_service_start_handles_retirement_late_start_and_failure_replacement() {
+    let _env = crate::app::test_env::StableEnvGuard::new();
+    cache_host_peer_descriptor(prepared()).await;
     // 1. Retired generation blocks deferred start before the detached stop_services task runs.
     {
         let f = Fixture::build_without_direct_load().await;
@@ -846,6 +852,8 @@ async fn deferred_service_start_handles_retirement_late_start_and_failure_replac
 // Current-thread runtime: a load started in the background cannot finish before `send` returns.
 #[tokio::test(flavor = "current_thread")]
 async fn failed_lazy_load_retries_on_background_observation_and_next_use() {
+    let _env = crate::app::test_env::StableEnvGuard::new();
+    cache_host_peer_descriptor(prepared()).await;
     let f = Fixture::build_without_direct_load().await;
     let path = f._dir.path().join("registry.sqlite3");
     let registry = BundleRegistry::connect(path.to_str().unwrap())

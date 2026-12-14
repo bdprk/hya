@@ -168,6 +168,493 @@ fn git_cmd(dir: &Path, args: &[&str]) {
     assert!(out.status.success(), "{out:?}");
 }
 
+#[tokio::test]
+async fn reported_uri_preserves_the_declared_local_write_for_undo() {
+    undo_mixed_write(false, true).await;
+}
+
+#[tokio::test]
+async fn reported_uri_and_local_directory_preserve_the_child_write_for_undo() {
+    undo_mixed_write(true, true).await;
+    undo_mixed_write(true, false).await;
+}
+
+async fn undo_mixed_write(directory: bool, existing: bool) {
+    use hya_backend::tool::effects::{
+        Candidate, EffectClass, EffectQuery, EffectSelector, Exclusivity, ReportedEffects,
+    };
+    struct Query(bool);
+    impl EffectQuery for Query {
+        fn query<'a>(
+            &'a self,
+            _: &'a Path,
+            calls: &'a [Candidate<'a>],
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<Vec<ReportedEffects>, hya_backend::tool::ToolError>,
+        > {
+            Box::pin(async move {
+                assert_eq!(calls.len(), 1);
+                Ok(vec![ReportedEffects {
+                    class: EffectClass::WorkspaceWrite,
+                    exclusivity: Exclusivity::Concurrent,
+                    reads: vec![],
+                    writes: if self.0 {
+                        vec!["out".into(), "virt://entry".into()]
+                    } else {
+                        vec!["virt://entry".into()]
+                    },
+                }])
+            })
+        }
+    }
+    let tools = support::stand_in_registry();
+    let mut write = tools
+        .resolve("write")
+        .unwrap()
+        .with_effect_selector(Some(EffectSelector {
+            effect_class: EffectClass::WorkspaceWrite,
+            exclusivity: Some(Exclusivity::Concurrent),
+            read_set: vec![],
+            write_set: if directory {
+                vec![]
+            } else {
+                vec!["/path".into()]
+            },
+        }));
+    write.effect_query = Some(Arc::new(Query(directory)));
+    tools.remove("write");
+    tools.register_resolved(write, &[], None).unwrap();
+    let dir = support::TestDir::new("revert-uri");
+    let file = dir.path().join("out/local.txt");
+    let input_path = if existing {
+        std::fs::create_dir(dir.path().join("out")).unwrap();
+        std::fs::write(&file, "before").unwrap();
+        std::os::unix::fs::symlink("local.txt", dir.path().join("out/link.txt")).unwrap();
+        "out/link.txt"
+    } else {
+        "out/local.txt"
+    };
+    let write = tool_turn("write", json!({"path":input_path,"content":"after"}));
+    let mut script = write.clone();
+    if existing {
+        script.extend(tool_turn(
+            "edit",
+            json!({"path":input_path,"old":"after","new":"middle"}),
+        ));
+        if directory {
+            script.extend(tool_turn(
+                "write",
+                json!({"path":"out/local.txt","content":"after"}),
+            ));
+        } else {
+            script.extend(write);
+        }
+    }
+    let provider = FakeProvider::scripted_turns(script);
+    let engine = support::engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        support::test_runtime(Arc::new(tools)),
+        crate::common::bypass(),
+    )
+    .await;
+    let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    let agent = support::agent_spec("hya-main", "fake", dir.path());
+    let prompt = async |text: &str| {
+        let user = engine
+            .admit_user_prompt(session, text.into())
+            .await
+            .unwrap();
+        engine
+            .run_turn(session, &agent, CancellationToken::new())
+            .await
+            .unwrap();
+        user
+    };
+    prompt("write").await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    let first = engine.replay(session).await.unwrap();
+    let undo = engine
+        .revert_session(session, RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    assert_eq!(undo.files.len(), 1, "{:?}", undo.files);
+    assert!(undo.files[0].error.is_none(), "{:?}", undo.files);
+    assert_eq!(read_opt(&file).as_deref(), existing.then_some("before"));
+    engine.unrevert_session(session).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    if existing {
+        // Undo the first edit once whether the second write names the
+        // same link or its target and restores the initial bytes.
+        let edit = prompt("edit").await;
+        assert_eq!(read_opt(&file).as_deref(), Some("middle"));
+        prompt("write").await;
+        assert_eq!(read_opt(&file).as_deref(), Some("after"));
+        let undo = engine
+            .revert_session(session, RevertTarget::Message(edit))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_opt(&file).as_deref(),
+            Some("after"),
+            "{:?}",
+            undo.files
+        );
+        assert_eq!(undo.files.len(), 1);
+        assert!(undo.files[0].error.is_none(), "{:?}", undo.files);
+    }
+    // The file watch reports the target name even if the tool used a link.
+    for entry in first {
+        if let Event::FilesObserved {
+            external: true,
+            files,
+            ..
+        } = entry.event
+        {
+            assert!(
+                !files
+                    .iter()
+                    .any(|f| f.path.ends_with("/out/local.txt") && f.size == Some(5)),
+                "own write reported as external: {files:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn undo_does_not_follow_a_replaced_destination() {
+    for redo in [false, true] {
+        let dir = support::TestDir::new("revert-replaced-destination");
+        let root = dir.path().canonicalize().unwrap();
+        let (link, a, b) = (root.join("link"), root.join("a"), root.join("b"));
+        std::fs::write(&a, "original").unwrap();
+        std::fs::write(&b, "unrelated").unwrap();
+        std::os::unix::fs::symlink("a", &link).unwrap();
+        let fx = revert_fixture(
+            &root,
+            tool_turn("write", json!({"path":"link","content":"tool"})),
+        )
+        .await;
+        fx.prompt("write").await;
+        assert_eq!(read_opt(&a).as_deref(), Some("tool"));
+        let undo = || {
+            fx.engine
+                .revert_session(fx.session, RevertTarget::LastUserMessage)
+        };
+        if redo {
+            assert!(undo().await.unwrap().files[0].error.is_none());
+            // A matching snapshot alone must not let redo follow a different link.
+            std::fs::write(&b, "original").unwrap();
+        }
+        std::fs::rename(&a, root.join("c")).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("c", &link).unwrap();
+        std::os::unix::fs::symlink("b", &a).unwrap();
+        let files = if redo {
+            fx.engine.unrevert_session(fx.session).await.unwrap()
+        } else {
+            undo().await.unwrap().files
+        };
+        let untouched = if redo { "original" } else { "unrelated" };
+        assert_eq!(read_opt(&b).as_deref(), Some(untouched), "{files:?}");
+        assert_eq!(
+            read_opt(&link).as_deref(),
+            Some(if redo { "original" } else { "tool" })
+        );
+        assert!(files[0].error.is_some(), "{files:?}");
+    }
+}
+
+#[tokio::test]
+async fn chained_undo_keeps_an_observed_change_without_a_restorable_preimage() {
+    let dir = support::TestDir::new("undo-observed");
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("a.txt");
+    let script = [
+        tool_turn("write", json!({"path":"a.txt","content":"first"})),
+        text_turn("observed"),
+    ]
+    .concat();
+    let fx = revert_fixture(&root, script).await;
+    let first = fx.prompt("create").await;
+    let second = fx.prompt("observe").await;
+    std::fs::write(&file, "shell").unwrap();
+    fx.engine
+        .store()
+        .append_event(
+            fx.session,
+            &Event::FilesChanged {
+                session: fx.session,
+                message: *fx.visible().await.last().unwrap(),
+                call: None,
+                files: vec![hya_native_v3_wire::domain::FileChange {
+                    path: file.to_str().unwrap().into(),
+                    before: FileState::Omitted {
+                        size: 5,
+                        reason: "concurrent write".into(),
+                    },
+                    observed: true,
+                    pinned: true,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    for message in [second, first] {
+        let undo = fx
+            .engine
+            .revert_session(fx.session, RevertTarget::Message(message))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_opt(&file).as_deref(),
+            Some("shell"),
+            "{:?}",
+            undo.files
+        );
+        assert_eq!(undo.files.len(), 1);
+        assert!(undo.files[0].observed && !undo.files[0].restored.restorable());
+    }
+    fx.engine.unrevert_session(fx.session).await.unwrap();
+    assert_eq!(read_opt(&file).as_deref(), Some("shell"));
+}
+
+#[tokio::test]
+async fn skipped_link_does_not_name_a_later_write_to_a_stable_destination() {
+    let dir = support::TestDir::new("revert-skipped-link");
+    let root = dir.path().canonicalize().unwrap();
+    let link = root.join("link");
+    let target = root.join("target");
+    let other = root.join("other");
+    std::fs::write(&target, "before").unwrap();
+    std::fs::write(&other, "other").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let script = [
+        text_turn("moved"),
+        tool_turn("write", json!({"path":"link","content":"edited"})),
+    ]
+    .concat();
+    let fx = revert_fixture(&root, script).await;
+    fx.prompt("link moved during write").await;
+    let message = *fx.visible().await.last().unwrap();
+    // Two tool calls can record changes under the same assistant message.
+    for before in [
+        FileState::Absent,
+        FileState::Omitted {
+            size: 0,
+            reason: "link target changed during write".into(),
+        },
+    ] {
+        fx.engine
+            .store()
+            .append_event(
+                fx.session,
+                &Event::FilesChanged {
+                    session: fx.session,
+                    message,
+                    call: None,
+                    files: vec![hya_native_v3_wire::domain::FileChange {
+                        path: link.to_str().unwrap().into(),
+                        before,
+                        observed: false,
+                        pinned: false,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+    }
+    fx.prompt("stable write").await;
+    assert_eq!(read_opt(&target).as_deref(), Some("edited"));
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&other, &link).unwrap();
+    fx.engine
+        .revert_session(fx.session, RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    assert_eq!(read_opt(&other).as_deref(), Some("other"));
+    assert_eq!(read_opt(&target).as_deref(), Some("before"));
+}
+
+#[tokio::test]
+async fn undo_uses_the_destination_at_write_time_even_if_a_link_moves() {
+    let dir = support::TestDir::new("revert-retarget");
+    let root = dir.path().canonicalize().unwrap();
+    let (link, a, b) = (root.join("link"), root.join("a"), root.join("b"));
+    std::fs::write(&a, "x").unwrap();
+    std::fs::write(&b, "y").unwrap();
+    std::os::unix::fs::symlink("a", &link).unwrap();
+    let script = [
+        tool_turn("write", json!({"path":"link","content":"new"})),
+        tool_turn("write", json!({"path":"b","content":"x"})),
+    ]
+    .concat();
+    let fx = revert_fixture(&root, script).await;
+    let first = fx.prompt("write link").await;
+    fx.prompt("write b").await;
+    assert_eq!(read_opt(&a).as_deref(), Some("new"));
+    assert_eq!(read_opt(&b).as_deref(), Some("x"));
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("b", &link).unwrap();
+    let undo = fx
+        .engine
+        .revert_session(fx.session, RevertTarget::Message(first))
+        .await
+        .unwrap();
+    assert_eq!(read_opt(&b).as_deref(), Some("y"), "{:?}", undo.files);
+    assert_eq!(read_opt(&a).as_deref(), Some("x"));
+    assert_eq!(undo.files.len(), 2);
+    fx.engine.unrevert_session(fx.session).await.unwrap();
+    assert_eq!(read_opt(&a).as_deref(), Some("new"));
+    assert_eq!(read_opt(&b).as_deref(), Some("x"));
+}
+
+// APFS requires valid UTF-8 file names.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn undo_does_not_replace_non_utf8_target_names_with_lossy_strings() {
+    use std::os::unix::ffi::OsStrExt;
+    for undo_earlier in [false, true] {
+        let dir = support::TestDir::new("revert-raw-link");
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join(std::ffi::OsStr::from_bytes(b"file-\xff"));
+        let other = root.join("file-\u{fffd}");
+        std::fs::write(&file, "x").unwrap();
+        std::fs::write(&other, "y").unwrap();
+        let script = ["earlier", "y"]
+            .map(|value| tool_turn("write", json!({"path":"link","content":value})))
+            .concat();
+        let fx = revert_fixture(&root, script).await;
+        fx.prompt("ordinary file").await;
+        std::fs::remove_file(root.join("link")).unwrap();
+        std::os::unix::fs::symlink(&file, root.join("link")).unwrap();
+        fx.prompt("write").await;
+        assert_eq!(read_opt(&file).as_deref(), Some("y"));
+        let undo = fx
+            .engine
+            .revert_session(fx.session, RevertTarget::LastUserMessage)
+            .await
+            .unwrap();
+        assert_eq!(read_opt(&other).as_deref(), Some("y"), "{:?}", undo.files);
+        assert_eq!(read_opt(&file).as_deref(), Some("x"), "{:?}", undo.files);
+        if undo_earlier {
+            let earlier = fx
+                .engine
+                .revert_session(fx.session, RevertTarget::LastUserMessage)
+                .await
+                .unwrap();
+            assert!(earlier.files[0].error.is_some());
+            assert_eq!(read_opt(&file).as_deref(), Some("x"));
+        }
+        let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+        assert_eq!(read_opt(&file).as_deref(), Some("y"), "{redo:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn redo_keeps_the_pinned_destination_when_an_earlier_undo_followed_a_link() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = support::TestDir::new("revert-pinned-redo");
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join(std::ffi::OsStr::from_bytes(b"file-\xff"));
+    let link = root.join("link");
+    std::fs::write(&file, "base").unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let script = ["x", "y"]
+        .map(|value| tool_turn("write", json!({"path":"link","content":value})))
+        .concat();
+    let fx = revert_fixture(&root, script).await;
+    fx.prompt("link").await;
+    std::fs::remove_file(&link).unwrap();
+    std::fs::write(&link, "x").unwrap();
+    fx.prompt("ordinary file").await;
+    let undo = || {
+        fx.engine
+            .revert_session(fx.session, RevertTarget::LastUserMessage)
+    };
+    undo().await.unwrap();
+    assert_eq!(read_opt(&link).as_deref(), Some("x"));
+    std::fs::rename(&link, root.join("moved")).unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    undo().await.unwrap();
+    assert_eq!(read_opt(&file).as_deref(), Some("base"));
+    let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+    assert_eq!(read_opt(&file).as_deref(), Some("base"), "{redo:?}");
+    assert!(redo[0].error.is_some());
+}
+
+#[tokio::test]
+async fn undo_and_redo_keep_the_name_already_in_the_session_history() {
+    for upgrade_before_write in [true, false] {
+        let dir = support::TestDir::new("revert-existing-link");
+        let root = dir.path().canonicalize().unwrap();
+        let link = root.join("link");
+        std::fs::write(&link, "a").unwrap();
+        let second = if upgrade_before_write {
+            tool_turn("write", json!({"path":"link","content":"c"}))
+        } else {
+            text_turn("c")
+        };
+        let fx = revert_fixture(&root, [text_turn("b"), second].concat()).await;
+        // Replay the original event shape, before resolved destinations were recorded.
+        let legacy_write = async |content: &str| {
+            use hya_backend::core_kernel::kernel::file_snapshot::BatchBlobBudget;
+            let store = fx.engine.store();
+            let before = BatchBlobBudget::default()
+                .snapshot_path(store, fx.session, &link)
+                .await
+                .unwrap();
+            let user = fx.prompt(content).await;
+            std::fs::write(&link, content).unwrap();
+            store
+                .append_event(
+                    fx.session,
+                    &Event::FilesChanged {
+                        session: fx.session,
+                        message: *fx.visible().await.last().unwrap(),
+                        call: None,
+                        files: vec![
+                            serde_json::from_value(json!({"path":link,"before":before})).unwrap(),
+                        ],
+                    },
+                )
+                .await
+                .unwrap();
+            user
+        };
+        let first = legacy_write("b").await;
+        let make_link = || {
+            std::fs::rename(&link, root.join("target")).unwrap();
+            std::os::unix::fs::symlink("target", &link).unwrap();
+        };
+        if upgrade_before_write {
+            make_link();
+            fx.prompt("second").await;
+        } else {
+            legacy_write("c").await;
+        }
+        fx.engine
+            .revert_session(fx.session, RevertTarget::LastUserMessage)
+            .await
+            .unwrap();
+        assert_eq!(read_opt(&link).as_deref(), Some("b"));
+        if !upgrade_before_write {
+            make_link();
+        }
+        std::fs::write(&link, "external").unwrap();
+        fx.engine
+            .revert_session(fx.session, RevertTarget::Message(first))
+            .await
+            .unwrap();
+        assert_eq!(read_opt(&link).as_deref(), Some("a"));
+        let redo = fx.engine.unrevert_session(fx.session).await.unwrap();
+        assert_eq!(redo.len(), 1, "{redo:?}");
+        assert!(redo[0].error.is_none());
+        assert_eq!(read_opt(&link).as_deref(), Some("external"));
+    }
+}
+
 async fn write_revert_redo_and_prompt_commit() {
     let dir = support::TestDir::new("revert-write");
     let canon = dir.path().canonicalize().unwrap();
@@ -272,6 +759,231 @@ async fn write_revert_redo_and_prompt_commit() {
         fx.engine.unrevert_session(fx.session).await,
         Err(RevertError::NoRevertPending)
     ));
+}
+
+#[tokio::test]
+async fn workspace_restore_retries_after_lost_reply_and_preserves_local_redo() {
+    use futures::future::BoxFuture;
+    use hya_backend::engine::{RuntimeSource, RuntimeSourceId, RuntimeSourceOwner};
+    use hya_backend::tool::host_runtime::{DriverReport, DriverRequest, HostError, NativeDriver};
+
+    const LARGE: usize = 2 * 1024 * 1024 + 1;
+
+    #[derive(Default)]
+    struct Driver(Mutex<Option<serde_json::Value>>);
+    impl NativeDriver for Driver {
+        fn name(&self) -> &str {
+            "hya.workspace.v1"
+        }
+        fn run<'a>(
+            &'a self,
+            request: DriverRequest,
+            _: CancellationToken,
+        ) -> BoxFuture<'a, Result<DriverReport, HostError>> {
+            Box::pin(async move {
+                let file = request.workdir.join("shared.txt");
+                let current = std::fs::read_to_string(&file).unwrap();
+                let args = request.args;
+                let report = |stdout: String| {
+                    Ok(DriverReport {
+                        stdout,
+                        ..Default::default()
+                    })
+                };
+                if args["action"] == "state" {
+                    return report(current);
+                }
+                if request.workdir.join("refuse").exists() {
+                    return Ok(DriverReport {
+                        exit_code: 1,
+                        stderr: "restore declined".into(),
+                        ..Default::default()
+                    });
+                }
+                let target = args["target"].as_str().unwrap();
+                let mut last = self.0.lock().unwrap();
+                if last.as_ref() == Some(&args) && args["operation_id"].is_string() {
+                    assert_eq!(current, target);
+                    return report(current);
+                }
+                if args["expected"] != current {
+                    return Ok(DriverReport {
+                        exit_code: 1,
+                        stderr: "revision mismatch".into(),
+                        ..Default::default()
+                    });
+                }
+                std::fs::write(&file, target).unwrap();
+                let large = request.workdir.join("large.txt");
+                if target == "after" {
+                    std::fs::write(large, vec![b'x'; LARGE]).unwrap();
+                } else if target == "before" {
+                    std::fs::write(large, "small").unwrap();
+                } else {
+                    std::fs::write(large, "base").unwrap();
+                }
+                if last.is_none() {
+                    *last = Some(args);
+                    return Err(HostError::Cancelled);
+                }
+                assert_ne!(last.as_ref().unwrap()["operation_id"], args["operation_id"]);
+                report(target.into())
+            })
+        }
+    }
+    struct Owner(Vec<Arc<dyn NativeDriver>>);
+    impl RuntimeSourceOwner for Owner {
+        fn drivers(&self) -> &[Arc<dyn NativeDriver>] {
+            &self.0
+        }
+    }
+
+    let runtime = support::builtin_test_runtime();
+    runtime
+        .refresh(|r| {
+            r.upsert_sources(vec![RuntimeSource::new(
+                RuntimeSourceId::bundle("acme/files"),
+                [1; 32],
+                Arc::new(Owner(vec![Arc::new(Driver::default())])),
+                vec![],
+            )])
+        })
+        .unwrap();
+    let dir = support::TestDir::new("workspace-retry");
+    let file = dir.path().join("shared.txt");
+    std::fs::write(&file, "first").unwrap();
+    let local = dir.path().join("local.txt");
+    let redirected = dir.path().join("redirected.txt");
+    std::fs::write(&redirected, "original").unwrap();
+    let large = dir.path().join("large.txt");
+    std::fs::write(&large, "base").unwrap();
+    let refuse = dir.path().join("refuse");
+    std::fs::write(&local, "original").unwrap();
+    let mut script = tool_turn("write", json!({"path":"shared.txt","content":"after"}));
+    script[0].insert(
+        0,
+        FakeStep::ToolCall {
+            name: "write".into(),
+            input: json!({"path":"redirected.txt","content":"edited"}),
+        },
+    );
+    script[0].insert(
+        0,
+        FakeStep::ToolCall {
+            name: "write".into(),
+            input: json!({"path":"large.txt", "content":"x".repeat(LARGE)}),
+        },
+    );
+    script[0].insert(
+        0,
+        FakeStep::ToolCall {
+            name: "write".into(),
+            input: json!({"path":"local.txt", "content":"tool"}),
+        },
+    );
+    let mut first = tool_turn("write", json!({"path":"shared.txt","content":"before"}));
+    first[0].insert(
+        0,
+        FakeStep::ToolCall {
+            name: "write".into(),
+            input: json!({"path":"large.txt","content":"small"}),
+        },
+    );
+    first.extend(script);
+    let provider = FakeProvider::scripted_turns(first);
+    let engine = support::engine_with_router_and_runtime(
+        Arc::new(ProviderRouter::new().with(Arc::new(provider))),
+        runtime,
+        crate::common::bypass(),
+    )
+    .await;
+    let session = support::create_root_session(&engine, "hya-main", "fake", dir.path()).await;
+    let agent = support::agent_spec("hya-main", "fake", dir.path());
+    let earlier = engine
+        .admit_user_prompt(session, "first".into())
+        .await
+        .unwrap();
+    engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+    assert_eq!(read_opt(&large).as_deref(), Some("small"));
+    let user = engine
+        .admit_user_prompt(session, "write".into())
+        .await
+        .unwrap();
+    engine
+        .run_turn(session, &agent, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    assert_eq!(std::fs::metadata(&large).unwrap().len(), LARGE as u64);
+    let undo = || engine.revert_session(session, RevertTarget::LastUserMessage);
+    // A refused attempt must not freeze the redo preimages of a later attempt.
+    std::fs::write(&refuse, "").unwrap();
+    assert!(matches!(undo().await, Err(RevertError::Workspace(_))));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    std::fs::remove_file(&refuse).unwrap();
+    std::fs::write(&local, "manual").unwrap();
+    // The next attempt commits remotely but loses the reply.
+    assert!(matches!(undo().await, Err(RevertError::Workspace(_))));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+    let projection = engine.store().read_projection(session).await.unwrap();
+    assert!(projection.session.messages.iter().any(|m| m.id == user));
+    // A refusal on a different target must not invalidate the pending retry.
+    assert!(matches!(
+        engine
+            .revert_session(session, RevertTarget::Message(earlier))
+            .await,
+        Err(RevertError::Workspace(_))
+    ));
+    let undo = undo().await.unwrap();
+    assert_eq!(undo.files.len(), 4);
+    assert_eq!(read_opt(&large).as_deref(), Some("small"));
+    let oversized = undo
+        .files
+        .iter()
+        .find(|f| f.path.ends_with("/large.txt"))
+        .unwrap();
+    assert!(!oversized.saved.restorable());
+    assert!(oversized.error.is_none(), "{oversized:?}");
+    assert!(
+        undo.files
+            .iter()
+            .filter(|f| f.path != oversized.path)
+            .all(|f| f.can_redo() && f.saved != f.restored),
+        "{:?}",
+        undo.files
+    );
+    assert_eq!(std::fs::read_to_string(&local).unwrap(), "original");
+    // The second undo must keep the driver's original redo state.
+    engine
+        .revert_session(session, RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    assert_eq!(read_opt(&large).as_deref(), Some("base"));
+    // A matching destination after the driver returned may be a different file.
+    let moved = dir.path().join("moved.txt");
+    std::fs::rename(&redirected, &moved).unwrap();
+    std::fs::write(dir.path().join("other.txt"), "edited").unwrap();
+    std::os::unix::fs::symlink("other.txt", &redirected).unwrap();
+    let redo = engine.unrevert_session(session).await.unwrap();
+    assert!(
+        redo.iter()
+            .any(|f| f.path.ends_with("/redirected.txt") && f.error.is_some()),
+        "{redo:?}"
+    );
+    assert_eq!(std::fs::metadata(&large).unwrap().len(), LARGE as u64);
+    assert_eq!(
+        redo.iter().filter(|f| f.error.is_some()).count(),
+        1,
+        "{redo:?}"
+    );
+    assert_eq!(read_opt(&moved).as_deref(), Some("original"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    assert_eq!(std::fs::read_to_string(&local).unwrap(), "manual");
+    assert_eq!(std::fs::read(&large).unwrap(), vec![b'x'; LARGE]);
 }
 
 #[cfg(unix)]
@@ -539,6 +1251,31 @@ async fn redo_preserves_an_edit_skipped_by_a_second_undo() {
     fx.engine.unrevert_session(fx.session).await.unwrap();
     assert_eq!(std::fs::metadata(&file).unwrap().len(), edit.len() as u64);
     assert!(std::fs::read_to_string(&file).unwrap() == edit);
+}
+
+#[tokio::test]
+async fn undo_keeps_shell_changes_after_an_identical_write() {
+    let dir = support::TestDir::new("same-write");
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "original").unwrap();
+    let mut steps = tool_turn("write", json!({"path":"a.txt", "content":"original"}));
+    steps[0].insert(
+        1,
+        FakeStep::ToolCall {
+            name: "bash".into(),
+            input: json!({"command":"printf shell > a.txt"}),
+        },
+    );
+    let f = revert_fixture(dir.path(), steps).await;
+    f.prompt("write then run shell").await;
+    assert_eq!(read_opt(&file).as_deref(), Some("shell"));
+    let undo = f
+        .engine
+        .revert_session(f.session, RevertTarget::LastUserMessage)
+        .await
+        .unwrap();
+    assert!(undo.files.is_empty(), "{:?}", undo.files);
+    assert_eq!(read_opt(&file).as_deref(), Some("shell"));
 }
 
 async fn undo_restores_structured_edits_and_leaves_shell_changes() {

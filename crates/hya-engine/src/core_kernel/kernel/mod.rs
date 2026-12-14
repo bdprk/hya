@@ -38,24 +38,7 @@ pub use {
 };
 pub const AGENT: &str = "kernel";
 pub const EMPTY_TURN_NOTICES: usize = 2;
-const PROGRESS_CHECK_OUTPUT: u64 = 16_384;
-const PROGRESS_CHECK: &str = concat!(
-    "[hya] Progress check: compare the current result and evidence with the user's requirements. ",
-    "If all are verified, finish now. Otherwise focus the next action on a concrete gap. ",
-    "Respect requested optimization goals and stopping conditions. Skip unrequested refinements. ",
-    "No reply to this notice is needed.",
-);
-pub const COMPLETION_CHECK: &str = concat!(
-    "[hya] Completion check, sent once before this run ends. Compare the result with the request itself, not with your memory of it.\n",
-    "Use the existing tool results first. If they already verify the final state against the request, ",
-    "give the requested answer now without repeating checks or narrating this review.\n",
-    "Check only what is missing, uncertain, or changed since verification. Compare exact requirements ",
-    "literally. For variable inputs, test a case beyond the example. Use evidence independent of your ",
-    "implementation and its assumptions. Fix confirmed gaps and recheck affected results.\n",
-    "Remove your temporary files and unintended edits. Leave unrelated work alone. ",
-    "Never repeat or reverse an external action. ",
-    "Report any remaining uncertainty within the requested format.",
-);
+pub const COMPLETION_CHECK: &str = "[hya] Completion check, sent once before this run ends. Compare the result with the request itself, not with your memory of it.\n1. Re-read the request for deliverables, constraints, and exact requirements (paths, interfaces, strings, formats, commands, values, edge cases).\n2. Check final files on disk and real command output against each requirement. Reuse prior checks only if nothing changed since; otherwise inspect or test directly against expectations from the request or task materials, independent of your code. Compare required exact text or format character for character; for variable inputs, test beyond sample values.\n3. Review workspace status and diff: delete temporary files you created, and undo only your changes to existing behavior, interfaces, or defaults not required by the request or a reproduced failure (keep fixes for reproduced failures despite contrary comments).\n4. Fix and re-verify mismatches; leave satisfied results alone. Never repeat or reverse a completed external action—report doubts instead. Answer in the requested format, noting anything unverified only where that format allows.";
 pub(crate) const EMPTY_TURN: &str = "[hya] Your last turn ended with thinking only: no answer or tool call was received (after {n} output tokens). Continue from any useful conclusion below with the next tool call or your final answer. Record results you need later in brief visible text or the todo list rather than holding them only in thought.";
 const REASONING_DROPPED_NOTICE: &str = "[hya] Reasoning replay notice: earlier private reasoning may not be carried into later steps. Keep key conclusions, decisions, and evidence needed to resume in brief visible text alongside your tool calls or in the todo list.";
 const fn secs(n: u64) -> Duration {
@@ -396,14 +379,6 @@ pub async fn drive(
         let transient = request::ends_with_transient_notice(&req.messages);
         let carries_notice =
             pending_notice.is_some_and(|id| req.messages.iter().any(|m| m.id() == id));
-        let previous_output = proj
-            .session
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.id == message)
-            .and_then(|m| m.usage.as_ref())
-            .map_or(0, |u| u.tokens.output);
         drop(proj);
         let (round, served) = loop {
             let f = match harness.open(&mut req).await {
@@ -531,13 +506,6 @@ pub async fn drive(
         }
         if notify {
             pending_notice = Some(emit_sys(emit, session, REASONING_DROPPED_NOTICE.into()).await?);
-        } else if had_calls
-            && previous_output < PROGRESS_CHECK_OUTPUT
-            && usage.is_some_and(|u| u.output >= PROGRESS_CHECK_OUTPUT - previous_output)
-            && crate::tool::deadline::current()
-                .is_none_or(|d| d.stage() == crate::tool::deadline::Stage::Normal)
-        {
-            emit_sys(emit, session, PROGRESS_CHECK.into()).await?;
         }
         prev = had_calls.then_some(this);
         step += 1;

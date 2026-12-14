@@ -1,0 +1,14 @@
+# 0.64.0
+
+Adds zero-overhead online hot-reload across `.hyabundle` packages, server configuration and components, local binary rebuilds, and prebuilt `hya update` releases — with strict session and subagent generation pinning so running sessions never drop or drift.
+
+## Features
+
+- **Online `.hyabundle` hot-reload and session generation pinning (#429).** Wait-free `ArcSwap<RuntimeGeneration>` snapshots and per-session `StatefulReducer` pinning let installing, upgrading, enabling, disabling, or removing bundles (Native ABI v3 `cdylib`, JS/process tools, skills, slash commands, agents, hooks, and TUI extensions) take effect live with zero restart. Running sessions and subagents they spawn after an update stay pinned to their old generation until `/reload` or interrupt-and-restart, while new sessions immediately bind the latest generation.
+- **Live server component reload and cross-binary `SCM_RIGHTS` self-upgrade (#429).** Tier 1 `hya server reload` (`POST /v2/server:reload`, `SIGUSR1`, and event-driven file watchers on `config.toml`, `models.toml`, `permissions.toml`, `[mcp.*]`, and `bundles.db`) validates atomically before publishing. Tier 2 `hya server upgrade` transfers listening sockets over `SCM_RIGHTS` on the same port and hands single-writer SQLite ownership to the successor while draining predecessors forward `event_log` writes over a dedicated Unix socket, supporting star-topology chained multi-generation upgrades and WAL truncation on handoff and drain.
+- **Zero-downtime prebuilt `hya update`, immutable release store, and hot rollback (#430).** Installs releases into immutable `<prefix>/lib/hya/releases/<ver>-<sha>/` directories with shared `runtimes/`, atomic `current`/`previous` symlinks, kernel `flock` `.lease` garbage collection, and automatic migration of flat installs. Signs `release-manifest.json` with content-digest frontend build IDs; splits `update-preflight` into lock-free `--plan` and short CAS `--commit`/`--rollback` with `UpdateFreeze` watcher fencing, `--bundles=profile|compat|all|none` co-upgrades, `MigrationCompat` (`OnlineAdditive` vs `BreakingRequiresDrain`) SQLite gates, and `hya update --rollback` reverse Tier 2 hot-rollback.
+- **Full-stack TUI, WebUI, and `/update` hot-swap (#429, #430).** Session-isolated TUI extensions and catalogs, `drainUrl` control routing and silent `handoff` stream switching, `/reload [--force | server [--binary] | tui]`, `/update [check | apply | rollback]` with live `UpdateProgress` streaming, in-place CLI supervisor `execv` upgrade on TUI exit-75, and generic `SIGHUP` static-asset reload in `hya-tui-web`.
+
+## Fixes
+
+- **Native ABI v3 runtime socket hygiene (#429).** Keeps Tokio's Unix signal driver out of `RTLD_NODELETE` native bundle runtimes (enforced by `xtask` `repo_rules`) and deduplicates catalog scope file watches so repeated native `.so` hot-reloads leak zero file descriptors.

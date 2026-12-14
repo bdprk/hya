@@ -35,6 +35,8 @@ pub struct ProjectScopeRefresh {
     plugins: ProjectPluginSettings,
     permissions: Option<RuntimePermissions>,
     changes: FileChanges,
+    #[cfg(target_os = "macos")]
+    watch_generation: std::sync::atomic::AtomicU64,
     watched_scopes: Mutex<HashMap<ScopeKey, Vec<(PathBuf, WatchPath)>>>,
     scopes: Mutex<HashMap<ScopeKey, Arc<tokio::sync::Mutex<ProjectSources>>>>,
     config_plugins: Option<ConfigPlugins>,
@@ -247,6 +249,8 @@ impl ProjectScopeRefresh {
             plugins: ProjectPluginSettings::default(),
             permissions: None,
             changes: FileChanges::new(),
+            #[cfg(target_os = "macos")]
+            watch_generation: Default::default(),
             watched_scopes: Mutex::new(HashMap::new()),
             scopes: Mutex::new(HashMap::new()),
             config_plugins: None,
@@ -1121,6 +1125,13 @@ impl RuntimeCatalogRefresh for ProjectScopeRefresh {
         let before = watched.len();
         watched.retain(|k, _| live.contains(k) || *k == key);
         let changed = watched.get(&key) != Some(&desired);
+        // Re-resolve FSEvents destinations after a watched link is replaced.
+        #[cfg(target_os = "macos")]
+        let changed = self.changes.generation().is_some_and(|generation| {
+            self.watch_generation
+                .swap(generation, std::sync::atomic::Ordering::Relaxed)
+                != generation
+        }) || changed;
         if changed {
             watched.insert(key, desired);
         }

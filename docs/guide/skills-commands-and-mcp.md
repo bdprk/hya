@@ -73,7 +73,11 @@ transport = "http"
 
 Hya starts stdio MCP servers and stdio plugins in their own sessions without a controlling terminal. They cannot prompt on `/dev/tty`. For SSH-backed servers, load your key into `ssh-agent`, configure host trust ahead of time, and pass `-o BatchMode=yes` to make SSH fail immediately if it needs input.
 
-Tools from an MCP server appear as `mcp__<server>__<tool>` (for example `mcp__github__list_issues`) and go through your normal [permission modes and `permissions.toml` rules](projects-and-permissions.md) (such as `allow = ["mcp__github__*"]`). After editing `config.toml`, run `hya server restart` so the daemon picks up new server entries.
+Tools from an MCP server appear as `mcp__<server>__<tool>` (for example `mcp__github__list_issues`) and go through your normal [permission modes and `permissions.toml` rules](projects-and-permissions.md) (such as `allow = ["mcp__github__*"]`).
+
+Model providers accept tool names of at most 64 characters. When `mcp__<server>__<tool>` is longer, Hya shows the model a stable alias that fits: `mcp__<server>__` plus the start of the tool name, then `_` and a 10-character hash of the full name, for example `mcp__demo__xxxx…xxxx_3f9a0c12be`. If the shortened tool name ends in `_`, Hya uses `-` before the hash to avoid creating another `__` namespace separator. Calls still reach the server's original tool name. Permission rules still match the original `mcp__<server>__<tool>` name, `tool_exposure` keys still use the original tool name, and `allow = ["mcp__demo__*"]` covers aliased tools too. If a server name is so long (46 characters or more) that no alias fits, or a tool name contains characters other than letters, digits, `_`, and `-`, Hya skips that tool, logs a warning, and keeps the session and the server's other tools working.
+
+After editing `config.toml`, run `hya server restart` so the daemon picks up new server entries.
 
 ### Managing servers live with `/mcp`
 

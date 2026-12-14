@@ -78,7 +78,10 @@ def retired_symbols(path):
     return sorted({match.decode() for match in pattern.findall(path.read_bytes())})
 
 
-def verify_archives(registry, artifacts, profile, tmp):
+def verify_archives(registry, artifacts, profile, tmp, target):
+    darwin = target.endswith("-apple-darwin")
+    suffix = ".dylib" if darwin else ".so"
+    nm = ["nm", "-gU"] if darwin else ["nm", "-D", "--defined-only"]
     libraries = []
     for pin in profile:
         name, version = pin.rsplit("@", 1)
@@ -86,19 +89,21 @@ def verify_archives(registry, artifacts, profile, tmp):
         release = next(row for row in bundle["versions"] if row["version"] == version)
         if release["runtime_kind"] != "native":
             continue
-        archive = next(row for row in release["artifacts"]
-                       if row["target"] == "x86_64-unknown-linux-gnu")
+        archive = next((row for row in release["artifacts"] if row["target"] == target), None)
+        if archive is None:
+            raise ValueError(f"{pin} has no native artifact for {target}")
         if archive["abi_major"] != 3:
             raise ValueError(f"{pin} declares ABI {archive['abi_major']}")
-        library = tmp / "bundle.so"
+        library = tmp / f"bundle{suffix}"
         with library.open("wb") as stream:
             subprocess.run(
                 [shutil.which("7z") or "7zz", "x", "-so", "-r",
-                 artifacts / archive["filename"], "*.so"],
+                 artifacts / archive["filename"], f"*{suffix}"],
                 check=True, stdout=stream,
             )
-        exports = {line.split()[-1] for line in
-                   run("nm", "-D", "--defined-only", library).splitlines() if line}
+        exports = {line.split()[-1] for line in run(*nm, library).splitlines() if line.strip()}
+        if darwin:
+            exports = {symbol.removeprefix("_") for symbol in exports}
         retired = retired_symbols(library)
         if "hya_v3_entry" not in exports or retired:
             raise ValueError(f"{pin} failed native symbol verification: {retired}")
@@ -157,6 +162,7 @@ def sign_registry(registry, archives, scratch, root):
 
 
 def install(args, tmp):
+    target = json.loads(run(args.hya, "abi", "info", "--json", cwd=tmp))["target"]
     root = args.home / "test-trust-root.json"
     registry, archives_signed = sign_registry(args.registry, args.artifacts, tmp, root)
     profile = read_json(registry / "v2/profiles/default.json")["bundles"]
@@ -215,7 +221,7 @@ def install(args, tmp):
         "inventory": inventory,
         "installed_provenance": provenance,
         "requests": requests,
-        "native_archives": verify_archives(args.registry, args.artifacts, profile, tmp),
+        "native_archives": verify_archives(args.registry, args.artifacts, profile, tmp, target),
         "host_retired_symbols": retired,
         "source_abi_check": source_check,
     }
