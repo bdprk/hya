@@ -3050,13 +3050,17 @@ pub(super) async fn revert_session(
         RevertError::SessionNotFound => V2Error::new(Code::SessionNotFound, e.to_string()),
         RevertError::Busy => V2Error::session_busy(),
         RevertError::MessageNotFound(_) => V2Error::not_found(e.to_string()),
+        RevertError::Workspace(_) => V2Error::failed_precondition(e.to_string()),
         RevertError::Core(c) => V2Error::from(c),
         _ => V2Error::invalid_argument(e.to_string()),
     })?;
     drop(run);
     Ok(Json(pb::RevertSessionResponse {
         session: Some(projection_info(&st, s).await?),
-        files: files.iter().map(convert::reverted_file).collect(),
+        files: files
+            .iter()
+            .map(|f| convert::reverted_file(f, req.undo))
+            .collect(),
     }))
 }
 

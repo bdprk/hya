@@ -155,7 +155,7 @@ hya -p <PROMPT | ->
 | --- | --- |
 | `--json` | Stream committed `Event` envelopes as JSONL on `stdout`. |
 | `--include-subagents` | Include child and grandchild subagent events in `--json` output (in-process mode). |
-| `--time-budget <SECS>` | Wall-clock deadline in seconds. Injects wrap-up notices, caps per-call `bash` waits and enables the [deliverable gate](../advanced/automation.md). Without a budget, direct runs can give one reminder about missing outputs inside the session work directory after tool use. |
+| `--time-budget <SECS>` | Wall-clock deadline in seconds; injects wrap-up notices, caps per-call `bash` waits, and turns on the deliverable gate: the run does not end while an absolute path that the prompt names, and that was missing at the start, still does not exist ([details](../advanced/automation.md)). |
 | `-c, --continue` | Continue the latest active session on `--db` (conflicts with `-s` and `--ephemeral`). |
 | `-s, --session <SESSION_ID>` | Continue a specific session ID on `--db` (conflicts with `-c` and `--ephemeral`). |
 | `--ephemeral` | Run against a transient in-memory store without touching `--db`. |
@@ -288,7 +288,7 @@ Logout with `claude-plan` clears local credentials only. Hya warns if it cannot 
 
 | Command | Description |
 | --- | --- |
-| `hya provider add [--name <ID>] [--base-url <URL>] [--protocol <KIND>] [--api-key <KEY> \| --api-key-stdin] [-y]` | Interactive or scripted wizard to add a provider to `models.toml`, test `/models`, and sync a running daemon. |
+| `hya provider add [--name <ID>] [--base-url <URL>] [--protocol <KIND>] [--api-key <KEY> \| --api-key-stdin] [--proxy <URL>] [-y]` | Interactive or scripted wizard to add a provider to `models.toml`, discover models, and sync a running daemon. With `--protocol <KIND>` for a process provider declaring `endpoint: "none"`, omit `--base-url`. If it supports subscription sign-in, a key is optional. `--proxy` (`http://` or `https://`) sends the provider's requests through that proxy and saves it as `proxy`. |
 | `hya provider list [--refresh] [--json]` | List configured providers with protocol, base URL, auth status, and model count. |
 | `hya provider remove <ID> [-y]` | Remove a provider from `models.toml`, delete its saved credentials, and clear its model cache. |
 

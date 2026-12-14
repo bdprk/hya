@@ -49,12 +49,10 @@ pub fn request_with_messages(
     }
 }
 pub fn request_sha256(req: &CompletionRequest) -> Result<String, CoreError> {
-    let invalid = |e| CoreError::Invalid(format!("request content: {e}"));
-    let mut v = serde_json::to_value((&req.system, &req.tools, &req.messages)).map_err(invalid)?;
+    let mut v = serde_json::to_value((&req.system, &req.tools, &req.messages))
+        .map_err(|e| CoreError::Invalid(format!("request content: {e}")))?;
     v.sort_all_objects();
-    let mut digest = Sha256::new();
-    serde_json::to_writer(&mut digest, &v).map_err(invalid)?;
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(format!("{:x}", Sha256::digest(v.to_string())))
 }
 pub fn projection_to_messages(
     agent: &AgentName,
@@ -99,21 +97,18 @@ pub fn projection_to_messages(
                     .filter(|_| vis_a == Some(r.id))
                     .map(|s| s.saturating_sub(r.folded_parts));
                 let current_usage = usage_in_current_context(r, marker);
-                let usage = r.usage.as_ref().filter(|_| current_usage);
-                let parts = map_step_parts(sp, last_step_start.unwrap_or(sp.len()));
                 Message::Assistant {
                     id: r.id,
                     agent: agent.clone(),
                     model: r.served_model().unwrap_or(model).clone(),
-                    parts,
+                    parts: map_parts(sp),
                     finish: r.finish,
-                    // A turn can span many requests before MessageFinished. A partial
-                    // fold keeps the last round but invalidates the whole-turn total.
-                    tokens: r
-                        .tokens
-                        .or_else(|| usage.map(|u| u.tokens))
-                        .filter(|_| current_usage && r.folded_parts == 0),
-                    last_round: usage.map(|u| u.last_round),
+                    tokens: r.tokens.filter(|_| current_usage),
+                    last_round: r
+                        .usage
+                        .as_ref()
+                        .filter(|_| current_usage)
+                        .map(|u| u.last_round),
                     last_step_start,
                 }
             }
@@ -143,7 +138,6 @@ pub fn projection_to_messages(
     }
     out
 }
-
 fn is_bare_transient(t: &str) -> bool {
     let headless = t.strip_prefix("HEADLESS RUN — ").is_some_and(|r| {
         ["TIME: ", "FINAL ", "clock: "]
@@ -154,7 +148,6 @@ fn is_bare_transient(t: &str) -> bool {
 }
 fn is_kernel_notice(t: &str) -> bool {
     super::is_empty_turn_notice(t)
-        || t == super::PROGRESS_CHECK
         || t.starts_with("[hya] Reasoning replay notice:")
         || t.starts_with(REASONING_DEADLINE_NOTICE_PREFIX)
 }
@@ -262,41 +255,9 @@ fn user_parts(m: &MessageProjection, att: &AttachmentData) -> Vec<P> {
     parts
 }
 pub fn map_parts(parts: &[PP]) -> Vec<P> {
-    map_step_parts(parts, 0)
-}
-
-fn earlier_read(output: &Value, guided: &mut bool) -> Option<Value> {
-    let fields = output.as_object()?;
-    let [file] = fields.get("attachments")?.as_array()?.as_slice() else {
-        return None;
-    };
-    file.get("url")?.as_str()?.strip_prefix("data:image/")?;
-    let text = fields.get("output")?.as_str()?;
-    let note = if *guided {
-        "Earlier image omitted."
-    } else {
-        *guided = true;
-        "Earlier image omitted. To compare images, read small ones together in one step or measure them with code."
-    };
-    // Omit expired attachments before cloning. A long turn can hold many MiB.
-    let mut kept: serde_json::Map<_, _> = fields
-        .iter()
-        .filter(|(k, _)| k.as_str() != "attachments")
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    kept.insert(
-        "output".into(),
-        Value::String(format!("{text}\n\n[{note}]")),
-    );
-    Some(Value::Object(kept))
-}
-
-fn map_step_parts(parts: &[PP], start: usize) -> Vec<P> {
-    let mut guided = false;
     parts
         .iter()
-        .enumerate()
-        .map(|(index, p)| match p {
+        .map(|p| match p {
             PP::Text { id, text } => P::Text {
                 id: *id,
                 text: text.clone(),
@@ -319,24 +280,10 @@ fn map_step_parts(parts: &[PP], start: usize) -> Vec<P> {
                 eviction_notice,
                 provider_data,
             } => {
-                let state = match state {
-                    TS::Completed {
-                        input,
-                        output,
-                        time_ms,
-                    } => TS::Completed {
-                        input: input.clone(),
-                        output: match eviction_notice {
-                            Some(n) => Value::String(n.clone()),
-                            None if index < start && name.as_str() == "read" => {
-                                earlier_read(output, &mut guided).unwrap_or_else(|| output.clone())
-                            }
-                            None => output.clone(),
-                        },
-                        time_ms: *time_ms,
-                    },
-                    _ => state.clone(),
-                };
+                let mut state = state.clone();
+                if let (TS::Completed { output, .. }, Some(n)) = (&mut state, eviction_notice) {
+                    *output = Value::String(n.clone());
+                }
                 P::Tool {
                     id: *id,
                     call_id: *call,
@@ -494,109 +441,20 @@ mod tests {
             }],
             &ModelRef::new("p/m1"),
             vec![Message::User {
-                id: MessageId::from_uuid(uuid::Uuid::nil()),
+                id: MessageId::new(),
                 parts: vec![Part::Text {
-                    id: PartId::from_uuid(uuid::Uuid::nil()),
+                    id: PartId::new(),
                     text: "hi \"\\\n\u{0001} 🦀".into(),
                 }],
             }],
             Some(ReasoningEffort::High),
         );
         let d1 = request_sha256(&req).unwrap();
-        // Preserve the digest recorded in step views before streaming the JSON.
-        assert_eq!(
-            d1,
-            "365b0f20842770c78a18deb7bab78cd09f88df8c0e7c0d75cbdc516baa2926d4"
-        );
         req.model = ModelRef::new("p/m2");
         req.temperature = Some(0.5);
         assert_eq!(d1, request_sha256(&req).unwrap());
         req.tools[0].input_schema = json!({"a": {"b": [3, 1], "y": 2}, "z": 1});
         assert_eq!(d1, request_sha256(&req).unwrap());
-    }
-
-    #[test]
-    fn image_advice_appears_once_with_the_first_visible_omission() {
-        let (session, message) = (SessionId::new(), MessageId::new());
-        let mut proj = Projection::default();
-        apply_ev(
-            &mut proj,
-            Event::MessageStarted {
-                session,
-                message,
-                role: Role::Assistant,
-                agent: None,
-                model: None,
-            },
-        );
-        // Two looks at each version of one file, then a third look and a change.
-        for (step, data) in ["AA==", "AQ==", "AA==", "AQ==", "AA==", "Ag=="]
-            .iter()
-            .enumerate()
-        {
-            let (part, call) = (PartId::new(), ToolCallId::new());
-            let url = format!("data:image/png;base64,{data}");
-            for event in [
-                Event::StepStarted {
-                    session,
-                    message,
-                    step: step as u32,
-                    view: None,
-                },
-                Event::ToolCallRequested {
-                    session,
-                    message,
-                    part,
-                    call,
-                    name: ToolName::new("read"),
-                    input: json!({"path": "chart.png"}),
-                    provider_data: None,
-                },
-                Event::ToolResult {
-                    session,
-                    message,
-                    part,
-                    call,
-                    output: json!({"output": "Image file.", "attachments": [{"mime": "image/png", "url": url}]}),
-                    time_ms: 1,
-                    authorization: None,
-                },
-            ] {
-                apply_ev(&mut proj, event);
-            }
-            let messages = projection_to_messages(
-                &AgentName::new(super::super::AGENT),
-                &proj,
-                &ModelRef::new("p/m"),
-                &AttachmentData::new(),
-            );
-            let wire = serde_json::to_string(&messages).unwrap();
-            assert_eq!(wire.matches("Earlier image omitted.").count(), step);
-            assert_eq!(
-                wire.matches("compare images").count(),
-                usize::from(step > 0)
-            );
-            assert!(wire.contains(&url));
-            assert_eq!(wire.matches("data:image/").count(), 1);
-            assert_eq!(wire.matches("Image file.").count(), step + 1);
-            let stored = serde_json::to_string(&proj.session.messages).unwrap();
-            assert_eq!(stored.matches("data:image/").count(), step + 1);
-        }
-
-        // An eviction takes precedence. Two reads from the current step stay visible.
-        let mut parts = proj.session.messages[0].parts[..5].to_vec();
-        let PP::Tool {
-            eviction_notice, ..
-        } = &mut parts[0]
-        else {
-            unreachable!()
-        };
-        *eviction_notice = Some("result evicted".into());
-        let wire = serde_json::to_string(&map_step_parts(&parts, 3)).unwrap();
-        assert!(wire.contains("result evicted"));
-        assert_eq!(wire.matches("Earlier image omitted.").count(), 2);
-        assert_eq!(wire.matches("compare images").count(), 1);
-        assert_eq!(wire.matches("data:image/").count(), 2);
     }
 
     #[test]

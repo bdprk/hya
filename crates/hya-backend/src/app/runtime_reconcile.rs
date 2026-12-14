@@ -635,7 +635,9 @@ async fn prepare_mcp(id: SourceId, mut config: McpServerConfig) -> PreparedResul
         .iter()
         .filter_map(|(t, eff)| {
             let name = t.name();
-            let exp = config.exposure_of(name.strip_prefix(&prefix).unwrap_or(name));
+            let source = server.source_tool_name(name);
+            let exp = config
+                .exposure_of(source.unwrap_or_else(|| name.strip_prefix(&prefix).unwrap_or(name)));
             (exp != McpExposure::Hidden).then(|| {
                 RuntimeSourceExport::tool(name, name, Vec::new(), t.clone(), ToolPermission::Mcp)
                     .with_effect_selector(eff.clone())

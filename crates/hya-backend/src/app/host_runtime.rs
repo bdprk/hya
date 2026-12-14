@@ -1526,7 +1526,7 @@ impl HostRuntime for AppHostRuntime {
                     &account_ref,
                 )
                 .await?;
-                crate::app::config::validate_base_url(&target.base_url).map_err(bad)?;
+                crate::app::config::require_endpoint(&kinds, &target.provider_id, &target.kind, &target.base_url).map_err(bad)?;
                 let pr = kinds.protocol(&target.kind).cloned().ok_or_else(|| {
                     HostError::Unavailable(format!(
                         "provider kind `{}` is unavailable for probing",
@@ -1547,6 +1547,7 @@ impl HostRuntime for AppHostRuntime {
                             &target.base_url,
                             target.credential,
                             &target.headers,
+                            target.proxy.as_deref(),
                             probe_timeout,
                         ),
                     )
@@ -1590,12 +1591,16 @@ impl HostRuntime for AppHostRuntime {
                     (probe_url, headers)
                 };
 
-                let client = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(std::time::Duration::from_secs(5))
-                    .timeout(std::time::Duration::from_secs(10))
-                    .build()
-                    .map_err(|e| HostError::Internal(e.to_string()))?;
+                let client = crate::provider::apply_proxy(
+                    reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .connect_timeout(std::time::Duration::from_secs(5))
+                        .timeout(std::time::Duration::from_secs(10)),
+                    target.proxy.as_deref(),
+                )
+                .map_err(HostError::Internal)?
+                .build()
+                .map_err(|e| HostError::Internal(e.to_string()))?;
                 let started = std::time::Instant::now();
                 match client.get(probe_url).headers(headers).send().await {
                     Ok(resp) => {
@@ -2161,6 +2166,7 @@ for line in sys.stdin:
             "hooks": [],
             "providers": [{
                 "kind": "mock-probe-proc",
+                "endpoint": "none",
                 "aliases": [],
                 "description": "Mock probe error provider",
                 "prompt_cache": False,
@@ -2291,7 +2297,7 @@ assets:
             agent,
             Arc::new(CategoryRegistry::default()),
         )
-        .with_account_files(auth_path, models_path)
+        .with_account_files(auth_path, models_path.clone())
         .with_provider_kinds(kinds);
 
         // Transport failure alongside auth_required MUST NOT report HTTP 401.
@@ -2330,7 +2336,12 @@ assets:
         assert_eq!(unauth.http_status, Some(401));
         assert_eq!(unauth.error.as_deref(), Some("authentication required"));
 
-        // Healthy account succeeds with HTTP 200.
+        // A process provider that needs no endpoint still probes its account.
+        std::fs::write(
+            &models_path,
+            "schema_version = 1\n[providers.anthropic-proc]\nkind = 'mock-probe-proc'\n",
+        )
+        .unwrap();
         let healthy = host
             .probe_provider_account("anthropic-proc", "healthy")
             .await

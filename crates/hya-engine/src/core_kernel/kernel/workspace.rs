@@ -2,31 +2,57 @@ use super::{Emit, file_snapshot};
 use crate::{core_kernel::error::CoreError, store::SessionStore};
 use hya_native_v3_wire::domain::{Projection, SessionId, event::FileStamp};
 use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::Arc};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use {
     hashlink::LinkedHashMap,
     std::collections::{BTreeSet, HashMap},
-    std::ffi::{CString, OsStr},
     std::fs,
-    std::io::{self, Read as _},
+    std::io,
     std::os::fd::{AsRawFd as _, FromRawFd as _},
-    std::os::unix::{ffi::OsStrExt as _, fs::FileExt as _},
     std::path::PathBuf,
-    std::sync::{LazyLock, Mutex, MutexGuard},
+    std::sync::{Mutex, MutexGuard},
     std::time::{Duration, Instant},
 };
 
-#[cfg(target_os = "linux")]
-type Readers = Arc<Mutex<HashMap<(PathBuf, SessionId), Reader>>>;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type Readers = Arc<Mutex<Registry>>;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remap<'a>(p: &'a Path, from: &Path, to: &Path) -> Cow<'a, Path> {
+    if from != to
+        && let Ok(rel) = p.strip_prefix(from)
+    {
+        return Cow::Owned(to.join(rel));
+    }
+    Cow::Borrowed(p)
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Default)]
+struct Registry {
+    sessions: HashMap<(PathBuf, SessionId), Reader>,
+    #[cfg(target_os = "macos")]
+    roots: HashMap<PathBuf, macos::Watch>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Registry {
+    fn retain(&mut self, keep: impl Fn(&(PathBuf, SessionId), &Reader) -> bool) {
+        self.sessions.retain(|k, r| keep(k, r));
+        #[cfg(target_os = "macos")]
+        self.roots
+            .retain(|root, _| self.sessions.keys().any(|(p, _)| root == p));
+    }
+}
+#[cfg(target_os = "macos")]
+mod macos;
 #[derive(Default, Clone)]
 pub struct WorkspaceWatches {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     readers: Readers,
 }
 #[derive(Default)]
 pub(super) struct Batch {
     pub files: Vec<FileStamp>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     cut: Option<(Readers, PathBuf, SessionId, u64)>,
 }
 pub struct ToolFileCheckpoint(Batch);
@@ -37,12 +63,22 @@ impl ToolFileCheckpoint {
 }
 impl Batch {
     pub(super) fn tool_observed(&self, _files: &[FileStamp]) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some((rs, root, sid, rev)) = &self.cut
             && !_files.is_empty()
         {
             let mut m = lock(rs);
-            let r = m.entry((root.clone(), *sid)).or_default();
+            let registry = &mut *m;
+            let r = registry.sessions.entry((root.clone(), *sid)).or_default();
+            #[cfg(target_os = "macos")]
+            if let Some(w) = registry.roots.get(root) {
+                r.poll.extend(
+                    _files
+                        .iter()
+                        .filter(|f| !w.monitors(&remap(Path::new(&f.path), &r.workdir, root)))
+                        .map(|f| f.path.clone()),
+                );
+            }
             for f in _files {
                 let e = r
                     .own
@@ -55,9 +91,9 @@ impl Batch {
         }
     }
     pub(super) fn committed(self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some((rs, root, sid, rev)) = self.cut
-            && let Some(r) = lock(&rs).get_mut(&(root, sid))
+            && let Some(r) = lock(&rs).sessions.get_mut(&(root, sid))
         {
             r.cut = Some(r.cut.unwrap_or(0).max(rev));
             r.own.retain(|_, (v, _)| *v > rev);
@@ -79,6 +115,10 @@ fn overlay<'a>(
 impl WorkspaceWatches {
     #[must_use]
     pub fn path_revision(&self, _path: &Path) -> Option<(u64, u64)> {
+        #[cfg(target_os = "macos")]
+        {
+            lock(&self.readers).path_revision(_path)
+        }
         #[cfg(target_os = "linux")]
         {
             let mut h = lock(HUB.as_ref().ok()?);
@@ -88,7 +128,7 @@ impl WorkspaceWatches {
                 .is_some_and(|p| h.dirs.contains_key(p))
                 .then_some((1, rev))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             None
         }
@@ -102,9 +142,9 @@ impl WorkspaceWatches {
     ) -> Result<Option<u64>, CoreError> {
         let proj = store.read_projection_shared(session).await?;
         let mut batch = self.changes(store, session, proj, pending, true).await;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let native = batch.cut.is_some();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let native = false;
         let files = std::mem::take(&mut batch.files);
         if let Some(ev) = file_snapshot::observation(session, true, files) {
@@ -122,7 +162,7 @@ impl WorkspaceWatches {
         pending: BTreeMap<String, FileStamp>,
         inventory: bool,
     ) -> Batch {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(dir) = &proj.session.workdir {
             let (rs, p, db) = (
                 self.readers.clone(),
@@ -131,66 +171,64 @@ impl WorkspaceWatches {
             );
             let (v, pend) = (proj.clone(), pending.clone());
             let task = tokio::task::spawn_blocking(move || {
-                let (root, known) = (p.canonicalize()?, overlay(&v.session.files, pend));
-                linux::changes(&rs, &root, db.as_ref(), session, &known, inventory)
+                let known = overlay(&v.session.files, pend);
+                native::changes(&rs, &p, db.as_ref(), session, &known, inventory)
             });
             if let Ok(Ok(Some(b))) = task.await {
                 return b;
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = (store, session, inventory);
         let known = overlay(&proj.session.files, pending);
         Batch {
             files: file_snapshot::external_changes(&known).await,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             cut: None,
         }
     }
     pub(super) async fn tool_cut(&self, _dir: &Path, _session: SessionId) -> ToolFileCheckpoint {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let (rs, dir) = (self.readers.clone(), _dir.to_owned());
             let task = tokio::task::spawn_blocking(move || {
                 let root = dir.canonicalize().ok()?;
+                #[cfg(target_os = "macos")]
+                let rev = lock(&rs).fence(&root, None).ok()?;
+                #[cfg(target_os = "linux")]
                 let rev = lock(HUB.as_ref().ok()?).fence().ok()?;
                 Some((rs, root, _session, rev))
             });
             let cut = task.await.ok().flatten();
             ToolFileCheckpoint(Batch { cut, files: vec![] })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             ToolFileCheckpoint(Batch::default())
         }
     }
     pub async fn remove_sessions(&self, _sessions: &[SessionId]) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if !_sessions.is_empty() {
             lock(&self.readers).retain(|(_, s), _| !_sessions.contains(s));
         }
     }
     pub async fn sweep_idle_readers(&self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let (now, keep) = (Instant::now(), Duration::from_secs(1800));
             lock(&self.readers).retain(|_, r| now.saturating_duration_since(r.last) < keep);
         }
     }
 }
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod native {
     use super::*;
-    const SELF_EV: u32 = libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
-    const TOPO_EV: u32 =
-        libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO;
-    const DIR_EV: u32 = TOPO_EV | SELF_EV | libc::IN_ATTRIB | libc::IN_MODIFY | libc::IN_ONLYDIR;
-    const MAX_WATCHES: usize = 8_192;
-    const MAX_ENTRIES: usize = 65_536;
+    pub(super) const MAX_ENTRIES: usize = 65_536;
     pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
         m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    fn opt<T>(r: io::Result<T>) -> io::Result<Option<T>> {
+    pub(super) fn opt<T>(r: io::Result<T>) -> io::Result<Option<T>> {
         match r {
             Err(e)
                 if matches!(
@@ -207,6 +245,10 @@ mod linux {
         pub last: Instant,
         pub cut: Option<u64>,
         pub own: HashMap<String, (u64, FileStamp)>,
+        #[cfg(target_os = "macos")]
+        pub poll: BTreeSet<String>,
+        #[cfg(target_os = "macos")]
+        pub workdir: PathBuf,
     }
     impl Default for Reader {
         fn default() -> Self {
@@ -214,35 +256,14 @@ mod linux {
                 last: Instant::now(),
                 cut: None,
                 own: HashMap::new(),
+                #[cfg(target_os = "macos")]
+                poll: BTreeSet::new(),
+                #[cfg(target_os = "macos")]
+                workdir: PathBuf::new(),
             }
         }
     }
-    pub(super) struct Hub {
-        ino: fs::File,
-        marker: fs::File,
-        mwd: i32,
-        wds: HashMap<i32, PathBuf>,
-        pub dirs: BTreeMap<PathBuf, i32>,
-        /// Watched roots and their exclusions, so re-watched subtrees keep the
-        /// root's skip list.
-        roots: BTreeMap<PathBuf, Vec<PathBuf>>,
-        failed: HashMap<PathBuf, Instant>,
-        rev: u64,
-        floor: u64,
-        log: LinkedHashMap<PathBuf, u64>,
-    }
-    pub(super) static HUB: LazyLock<io::Result<Mutex<Hub>>> =
-        LazyLock::new(|| Hub::new().map(Mutex::new));
-    fn add_watch(ino: &fs::File, path: &Path, mask: u32) -> io::Result<i32> {
-        let c = CString::new(path.as_os_str().as_bytes())?;
-        let wd = unsafe { libc::inotify_add_watch(ino.as_raw_fd(), c.as_ptr(), mask) };
-        if wd < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(wd)
-        }
-    }
-    fn allowed(root: &Path, path: &Path, ex: &[PathBuf]) -> bool {
+    pub(super) fn allowed(root: &Path, path: &Path, ex: &[PathBuf]) -> bool {
         let ok = path.strip_prefix(root).is_ok_and(|rel| {
             let skip = |c: std::path::Component<'_>| {
                 matches!(
@@ -257,159 +278,20 @@ mod linux {
         });
         ok && !ex.iter().any(|e| e == path)
     }
-    impl Hub {
-        fn new() -> io::Result<Self> {
-            let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let (ino, marker) = (unsafe { fs::File::from_raw_fd(fd) }, tempfile::tempfile()?);
-            let p = format!("/proc/self/fd/{}", marker.as_raw_fd());
-            let mwd = add_watch(&ino, Path::new(&p), libc::IN_MODIFY)?;
-            Ok(Self {
-                ino,
-                marker,
-                mwd,
-                wds: HashMap::new(),
-                dirs: BTreeMap::new(),
-                roots: BTreeMap::new(),
-                failed: HashMap::new(),
-                rev: 0,
-                floor: 0,
-                log: LinkedHashMap::new(),
-            })
-        }
-        fn reset_log(&mut self) {
-            self.log.clear();
-            self.floor = self.rev;
-        }
-        fn rm(&mut self, list: Vec<(PathBuf, i32)>) {
-            for (old, wd) in list {
-                self.dirs.remove(&old);
-                self.wds.remove(&wd);
-                unsafe { libc::inotify_rm_watch(self.ino.as_raw_fd(), wd) };
-            }
-        }
-        fn drop_prefix(&mut self, p: &Path) {
-            let it = self
-                .dirs
-                .range(p.to_path_buf()..)
-                .take_while(|(k, _)| k.starts_with(p));
-            let s = it.map(|(k, &v)| (k.clone(), v)).collect();
-            self.rm(s);
-        }
-        fn watch_tree(&mut self, root: &Path, start: &Path, ex: &[PathBuf]) -> io::Result<()> {
-            let (mut todo, mut seen, mut added) = (vec![start.to_owned()], 0usize, Vec::new());
-            let res: io::Result<()> = (|| {
-                while let Some(d) = todo.pop() {
-                    if !allowed(root, &d, ex) || self.dirs.contains_key(&d) {
-                        continue;
-                    }
-                    let Some(m) = opt(fs::symlink_metadata(&d))? else {
-                        continue;
-                    };
-                    if !m.is_dir() || d.canonicalize().ok().as_deref() != Some(d.as_path()) {
-                        continue;
-                    }
-                    if self.dirs.len() >= MAX_WATCHES {
-                        return Err(io::Error::other("watch budget exceeded"));
-                    }
-                    let Some(wd) = opt(add_watch(&self.ino, &d, DIR_EV))? else {
-                        continue;
-                    };
-                    self.wds.insert(wd, d.clone());
-                    self.dirs.insert(d.clone(), wd);
-                    added.push((d.clone(), wd));
-                    let Some(rd) = opt(fs::read_dir(&d))? else {
-                        continue;
-                    };
-                    for e in rd {
-                        seen += 1;
-                        if seen > MAX_ENTRIES {
-                            return Err(io::Error::other("entry budget exceeded"));
-                        }
-                        let e = e?;
-                        if e.file_type().is_ok_and(|t| t.is_dir()) {
-                            todo.push(e.path());
-                        }
-                    }
-                }
-                Ok(())
-            })();
-            if res.is_err() {
-                self.rm(added);
-            }
-            res
-        }
-        pub(super) fn fence(&mut self) -> io::Result<u64> {
-            self.marker.write_all_at(&[1], 0)?;
-            let (mut buf, mut seen, mut topo) = ([0u8; 4096], false, BTreeSet::new());
-            let end = Instant::now() + Duration::from_secs(5);
-            while !seen && Instant::now() < end {
-                let n = match (&self.ino).read(&mut buf) {
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    r => r?,
-                };
-                let (mut rest, hdr) = (&buf[..n], std::mem::size_of::<libc::inotify_event>());
-                while !rest.is_empty() {
-                    let ev =
-                        unsafe { rest.as_ptr().cast::<libc::inotify_event>().read_unaligned() };
-                    let (name, tail) = rest[hdr..].split_at(ev.len as usize);
-                    rest = tail;
-                    if ev.mask & libc::IN_Q_OVERFLOW != 0 {
-                        self.rev += 1;
-                        self.reset_log();
-                    } else if ev.wd == self.mwd {
-                        seen = true;
-                    } else if ev.mask & libc::IN_IGNORED == 0
-                        && let Some(dir) = self.wds.get(&ev.wd)
-                    {
-                        let end_n = name.iter().position(|&b| b == 0);
-                        let p = end_n.map_or_else(
-                            || dir.clone(),
-                            |e| dir.join(OsStr::from_bytes(&name[..e])),
-                        );
-                        if ev.mask & SELF_EV != 0
-                            || (ev.mask & libc::IN_ISDIR != 0 && ev.mask & TOPO_EV != 0)
-                        {
-                            topo.insert(p.clone());
-                        }
-                        self.rev += 1;
-                        if self.log.len() >= 8192 && !self.log.contains_key(&p) {
-                            self.reset_log();
-                        }
-                        self.log.remove(&p);
-                        self.log.insert(p, self.rev);
-                    }
-                }
-            }
-            for p in &topo {
-                self.drop_prefix(p);
-            }
-            for p in topo {
-                let Some((root, ex)) = self
-                    .roots
-                    .iter()
-                    .filter(|(r, _)| p.starts_with(r))
-                    .max_by_key(|(r, _)| r.as_os_str().len())
-                    .map(|(r, ex)| (r.clone(), ex.clone()))
-                else {
-                    continue;
-                };
-                let _ = self.watch_tree(&root, &p, &ex);
-            }
-            Ok(self.rev)
-        }
-    }
     pub(super) fn changes(
         readers: &Readers,
-        root: &Path,
+        dir: &Path,
         db: Option<&crate::store::DatabasePaths>,
         session: SessionId,
         known: &BTreeMap<String, FileStamp>,
         inventory: bool,
     ) -> io::Result<Option<Batch>> {
+        let canonical = dir.canonicalize()?;
+        let root = canonical.as_path();
+        #[cfg(target_os = "macos")]
+        let dir = if dir.is_absolute() { dir } else { root };
+        #[cfg(target_os = "linux")]
+        let dir = root;
         let mut ex = Vec::new();
         if let Some(d) = db {
             let paths = [
@@ -427,10 +309,26 @@ mod linux {
                 ex.push(PathBuf::from(s));
             }
         }
-        let Ok(hl) = HUB.as_ref() else {
-            return Ok(None);
-        };
+        #[cfg(target_os = "macos")]
+        let macos::Snapshot {
+            rev,
+            delta,
+            own,
+            mut poll,
+            initial,
+        } = lock(readers).snapshot(root, dir, &ex, session, known)?;
+        #[cfg(target_os = "macos")]
+        if inventory && let Some(files) = initial {
+            return Ok(Some(Batch {
+                files,
+                cut: Some((readers.clone(), root.to_owned(), session, rev)),
+            }));
+        }
+        #[cfg(target_os = "linux")]
         let (rev, delta, own) = {
+            let Ok(hl) = HUB.as_ref() else {
+                return Ok(None);
+            };
             let mut h = lock(hl);
             if h.failed.get(root).is_some_and(|&t| t > Instant::now()) {
                 return Ok(None);
@@ -446,7 +344,7 @@ mod linux {
             }
             let rev = h.fence()?;
             let mut rm = lock(readers);
-            let r = rm.entry((root.to_owned(), session)).or_default();
+            let r = rm.sessions.entry((root.to_owned(), session)).or_default();
             r.last = Instant::now();
             let d = r.cut.filter(|&v| watched && v >= h.floor).map(|v| {
                 let it = h.log.iter().rev().take_while(|(_, r)| **r > v);
@@ -459,18 +357,30 @@ mod linux {
         if !inventory && delta.is_none() {
             return Ok(None);
         }
+        // FileCapture uses the session's spelling (notably /var on Darwin).
+        // Keep the native watch canonical, and use one spelling in replay.
+        if dir != root {
+            for p in &mut ex {
+                *p = remap(p, root, dir).into_owned();
+            }
+        }
         let (full, mut cands, mut walked) = (delta.is_none(), BTreeMap::<String, u64>::new(), 0);
         let mut add = |k: String, r: u64| {
             cands.entry(k).and_modify(|x| *x = (*x).max(r)).or_insert(r);
         };
         for (seed, r) in delta.unwrap_or_else(|| BTreeMap::from([(root.to_owned(), 0)])) {
+            let seed = if dir == root {
+                seed
+            } else {
+                remap(&seed, root, dir).into_owned()
+            };
             if let Some(name) = seed.to_str() {
                 let pfx = format!("{}/", name.trim_end_matches('/'));
                 for (k, s) in known
                     .range(pfx.clone()..)
                     .take_while(|(k, _)| k.starts_with(&pfx))
                 {
-                    if s.size.is_some() && allowed(root, Path::new(k), &ex) {
+                    if s.size.is_some() && allowed(dir, Path::new(k), &ex) {
                         add(k.clone(), r);
                     }
                 }
@@ -484,9 +394,12 @@ mod linux {
                 if walked > MAX_ENTRIES {
                     return Ok(None);
                 }
-                let bad_par = p != root
-                    && p.parent().and_then(|d| d.canonicalize().ok()).as_deref() != p.parent();
-                if !allowed(root, &p, &ex) || bad_par {
+                let bad_par = p != dir
+                    && p.parent().is_none_or(|d| {
+                        !d.canonicalize()
+                            .is_ok_and(|resolved| resolved == remap(d, dir, root))
+                    });
+                if !allowed(dir, &p, &ex) || bad_par {
                     continue;
                 }
                 let Ok(m) = fs::symlink_metadata(&p) else {
@@ -511,14 +424,27 @@ mod linux {
         let mut files = Vec::new();
         for (name, r) in cands {
             let (p, before) = (Path::new(&name), known.get(&name));
-            let meta = match p.parent().map(fs::canonicalize).transpose() {
-                Ok(par) if par.as_deref() == p.parent() => fs::symlink_metadata(p),
-                Ok(_) => Err(io::ErrorKind::NotFound.into()),
-                Err(e) => Err(e),
-            };
             let own_same = |a: &FileStamp| {
                 own.get(&name)
                     .is_some_and(|(cut, o)| r <= *cut && before == Some(o) && o == a)
+            };
+            // Follow known aliases, but retain a vnode event even when
+            // the replacement has the same timestamp and size.
+            #[cfg(target_os = "macos")]
+            if poll.remove(&name) {
+                if let Some(after) = file_snapshot::stamp_sync(p)
+                    && (before != Some(&after) || (!full && !own_same(&after)))
+                {
+                    files.push(after);
+                }
+                continue;
+            }
+            let meta = match p.parent().map(fs::canonicalize).transpose() {
+                Ok(par) if par.as_deref() == remap(p, dir, root).parent() => {
+                    fs::symlink_metadata(p)
+                }
+                Ok(_) => Err(io::ErrorKind::NotFound.into()),
+                Err(e) => Err(e),
             };
             if let Some(after) = file_snapshot::stamp_metadata(p, meta)
                 && (after.size.is_some() || before.is_some_and(|s| s.size.is_some()))
@@ -527,10 +453,15 @@ mod linux {
                 files.push(after);
             }
         }
-        for (name, before) in known {
+        #[cfg(target_os = "macos")]
+        let polled = poll.iter().filter_map(|name| known.get_key_value(name));
+        #[cfg(target_os = "linux")]
+        let polled = known.iter().filter(|(name, _)| {
             let p = Path::new(name);
-            if (!allowed(root, p, &ex) || p.canonicalize().is_ok_and(|c| c != p))
-                && let Some(after) = file_snapshot::stamp_sync(p)
+            !allowed(root, p, &ex) || p.canonicalize().is_ok_and(|c| c != p)
+        });
+        for (name, before) in polled {
+            if let Some(after) = file_snapshot::stamp_sync(Path::new(name))
                 && after != *before
             {
                 files.push(after);
@@ -540,11 +471,15 @@ mod linux {
         Ok(Some(Batch { files, cut }))
     }
 }
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use native::{MAX_ENTRIES, Reader, allowed, lock, opt};
 #[cfg(target_os = "linux")]
-use linux::{HUB, Reader, lock};
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::HUB;
 
 #[cfg(test)]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
@@ -571,7 +506,8 @@ mod tests {
         }
         let ps = file_snapshot::stamp_sync(&polled).unwrap();
         let mut known_map = BTreeMap::from([(ps.path.clone(), ps)]);
-        let b1 = linux::changes(&watches.readers, &root, None, session, &known_map, true)?.unwrap();
+        let b1 =
+            native::changes(&watches.readers, &root, None, session, &known_map, true)?.unwrap();
         assert_eq!(b1.files.len(), 2);
         for f in &b1.files {
             known_map.insert(f.path.clone(), f.clone());
@@ -585,7 +521,8 @@ mod tests {
         fs::write(&created, "new")?;
         fs::write(&polled, "explicitly observed")?;
         fs::write(&hidden, "ignored")?;
-        let b2 = linux::changes(&watches.readers, &root, None, session, &known_map, true)?.unwrap();
+        let b2 =
+            native::changes(&watches.readers, &root, None, session, &known_map, true)?.unwrap();
         let actual: BTreeMap<_, _> = b2
             .files
             .iter()
@@ -602,7 +539,7 @@ mod tests {
             ])
         );
         watches.remove_sessions(&[session]).await;
-        assert!(lock(&watches.readers).is_empty());
+        assert!(lock(&watches.readers).sessions.is_empty());
         Ok(())
     }
 
@@ -613,19 +550,213 @@ mod tests {
         let readers = Readers::default();
         let session = SessionId::new();
         let known = BTreeMap::new();
-        linux::changes(&readers, &root, None, session, &known, true)?;
+        native::changes(&readers, &root, None, session, &known, true)?;
         for d in ["src/new", "target/debug", "node_modules/pkg", ".hya/jobs"] {
             fs::create_dir_all(root.join(d))?;
         }
         fs::create_dir(outside.path().join("venv"))?;
         fs::rename(outside.path().join("venv"), root.join(".venv"))?;
-        linux::changes(&readers, &root, None, session, &known, true)?;
+        native::changes(&readers, &root, None, session, &known, true)?;
+        #[cfg(target_os = "linux")]
         let hub = lock(HUB.as_ref().unwrap());
+        #[cfg(target_os = "macos")]
+        let guard = lock(&readers);
+        #[cfg(target_os = "macos")]
+        let hub = &guard.roots[&root];
         assert!(hub.dirs.contains_key(&root.join("src/new")));
         assert!(hub.dirs.contains_key(&root.join(".hya")));
         for d in ["target", "node_modules", ".hya/jobs", ".venv"] {
             assert!(!hub.dirs.contains_key(&root.join(d)), "{d} is watched");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn immediate_fences_keep_same_stamp_edits_and_replace_watches() -> io::Result<()> {
+        use std::fs::FileTimes;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let file = root.join("watched");
+        fs::write(&file, b"one")?;
+        let timestamp = fs::metadata(&file)?.modified()?;
+        let watches = WorkspaceWatches::default();
+        let session = SessionId::new();
+        let changes = |known: &BTreeMap<String, FileStamp>| {
+            native::changes(&watches.readers, &root, None, session, known, true)
+        };
+        let initial = changes(&BTreeMap::new())?.unwrap();
+        let known = BTreeMap::from([(initial.files[0].path.clone(), initial.files[0].clone())]);
+        initial.committed();
+        for i in 0..32 {
+            let before = watches.path_revision(&file).unwrap();
+            let dst = if i % 3 == 0 {
+                root.join("replacement")
+            } else {
+                file.clone()
+            };
+            fs::write(&dst, if i % 2 == 0 { b"two" } else { b"one" })?;
+            fs::File::open(&dst)?.set_times(FileTimes::new().set_modified(timestamp))?;
+            if dst != file {
+                fs::rename(&dst, &file)?;
+            }
+            let after = watches.path_revision(&file).unwrap();
+            assert_ne!(before, after);
+            // A permission check drained the queue. A reader still sees the
+            // edit until the batch's observation was successfully committed.
+            for commit in [false, true] {
+                let b = changes(&known)?.unwrap();
+                assert_eq!(b.files.as_slice(), [known.values().next().unwrap().clone()]);
+                if commit {
+                    b.committed();
+                }
+            }
+            assert!(changes(&known)?.unwrap().files.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_idle_and_single_edit_cost() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        for d in 0..16 {
+            let dir = root.join(d.to_string());
+            fs::create_dir(&dir)?;
+            for f in 0..64 {
+                fs::write(dir.join(f.to_string()), "old")?;
+            }
+        }
+        let watches = WorkspaceWatches::default();
+        let session = SessionId::new();
+        let changes = |known: &BTreeMap<String, FileStamp>| {
+            native::changes(&watches.readers, &root, None, session, known, true)
+        };
+        let start = Instant::now();
+        let mut batch = changes(&BTreeMap::new())?.unwrap();
+        let cold = start.elapsed();
+        assert_eq!(batch.files.len(), 1024);
+        let known = batch.files.drain(..).map(|s| (s.path.clone(), s)).collect();
+        batch.committed();
+        let start = Instant::now();
+        for _ in 0..20 {
+            let idle = changes(&known)?.unwrap();
+            assert!(idle.files.is_empty());
+            idle.committed();
+        }
+        let idle = start.elapsed() / 20;
+        let file = root.join("12/24");
+        fs::write(&file, "edited")?;
+        let start = Instant::now();
+        let batch = changes(&known)?.unwrap();
+        let edit = start.elapsed();
+        assert_eq!(batch.files, [file_snapshot::stamp_sync(&file).unwrap()]);
+        eprintln!("1024 files: cold {cold:?}, idle {idle:?}, one edit {edit:?}");
+        Ok(())
+    }
+    #[tokio::test]
+    async fn tool_observations_outside_the_watch_survive_commit() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let root = base.join("workspace");
+        fs::create_dir_all(root.join("target"))?;
+        let link = root.join("link");
+        let target = base.join("link-target");
+        let outside = base.join("external");
+        let pruned = root.join("target/explicit");
+        for path in [&target, &outside, &pruned] {
+            fs::write(path, "old")?;
+        }
+        #[cfg(target_os = "linux")]
+        symlink(&target, &link)?;
+        let watches = WorkspaceWatches::default();
+        let session = SessionId::new();
+        let changes = |known: &BTreeMap<String, FileStamp>| {
+            native::changes(&watches.readers, &root, None, session, known, true)
+        };
+        let initial = changes(&BTreeMap::new())?.unwrap();
+        assert!(initial.files.is_empty());
+        initial.committed();
+        #[cfg(target_os = "macos")]
+        symlink(&target, &link)?;
+        let observed = [&link, &outside, &pruned].map(|p| file_snapshot::stamp_sync(p).unwrap());
+        watches.tool_cut(&root, session).await.observe(&observed);
+        let known = observed.into_iter().map(|s| (s.path.clone(), s)).collect();
+        let idle = changes(&known)?.unwrap();
+        assert!(idle.files.is_empty());
+        idle.committed();
+        for path in [&target, &outside, &pruned] {
+            fs::write(path, "updated")?;
+        }
+        let changed = changes(&known)?.unwrap();
+        let actual = &changed.files;
+        assert_eq!(actual.len(), 3);
+        for path in [&link, &outside, &pruned] {
+            assert!(actual.contains(&file_snapshot::stamp_sync(path).unwrap()));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut known: BTreeMap<_, _> =
+                actual.iter().map(|s| (s.path.clone(), s.clone())).collect();
+            changed.committed();
+            let replacement = root.join("replacement");
+            fs::write(&replacement, "changed")?;
+            fs::File::open(&replacement)?.set_modified(fs::metadata(&target)?.modified()?)?;
+            fs::rename(&replacement, &link)?;
+            let regular = changes(&known)?.unwrap();
+            let stamp = file_snapshot::stamp_sync(&link).unwrap();
+            assert_eq!(regular.files, std::slice::from_ref(&stamp));
+            known.insert(stamp.path.clone(), stamp);
+            regular.committed();
+            symlink(&target, &replacement)?;
+            fs::rename(&replacement, &link)?;
+            let alias = changes(&known)?.unwrap();
+            let stamp = file_snapshot::stamp_sync(&link).unwrap();
+            assert_eq!(known.get(&stamp.path), Some(&stamp));
+            assert_eq!(alias.files, std::slice::from_ref(&stamp));
+            known.insert(stamp.path.clone(), stamp);
+            alias.committed();
+            fs::remove_file(&target)?;
+            let deleted = changes(&known)?.unwrap();
+            assert_eq!(deleted.files, [file_snapshot::stamp_sync(&link).unwrap()]);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn alias_workdir_preserves_paths_and_tool_edits_are_not_external() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path().canonicalize()?;
+        let real = base.join("workdir");
+        let dir = base.join("alias");
+        fs::create_dir(&real)?;
+        std::os::unix::fs::symlink(&real, &dir)?;
+        let file = dir.join("a");
+        fs::write(&file, "old")?;
+        let watches = WorkspaceWatches::default();
+        let session = SessionId::new();
+        let changes = |known: &BTreeMap<String, FileStamp>| {
+            native::changes(&watches.readers, &dir, None, session, known, true)
+        };
+        let initial = changes(&BTreeMap::new())?.unwrap();
+        assert_eq!(initial.files, [file_snapshot::stamp_sync(&file).unwrap()]);
+        initial.committed();
+        let rev = watches.path_revision(&file).unwrap();
+        fs::write(&file, "tool")?;
+        let stamp = file_snapshot::stamp_sync(&file).unwrap();
+        watches
+            .tool_cut(&dir, session)
+            .await
+            .observe(std::slice::from_ref(&stamp));
+        assert_ne!(watches.path_revision(&file).unwrap(), rev);
+        let known = BTreeMap::from([(stamp.path.clone(), stamp)]);
+        let batch = changes(&known)?.unwrap();
+        assert!(batch.files.is_empty());
+        batch.committed();
+        fs::write(&file, "external")?;
+        let batch = changes(&known)?.unwrap();
+        assert_eq!(batch.files, [file_snapshot::stamp_sync(&file).unwrap()]);
         Ok(())
     }
 }

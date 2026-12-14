@@ -603,7 +603,9 @@ async fn skill_listing_reports_diagnostics_and_manual_only_skills() {
     );
     write_rel(&dir, ".hya/commands/skill:taken.md", "reserved\n");
 
-    let q = enc(&dir.to_string_lossy());
+    let alias = dir.join("alias");
+    std::os::unix::fs::symlink(&dir, &alias).unwrap();
+    let q = enc(&alias.to_string_lossy());
     let skills = ok_get(&app, &format!("/v2/skills?directory={q}")).await;
     assert_eq!(
         named(&skills, "skills", "manual").unwrap()["disableModelInvocation"],

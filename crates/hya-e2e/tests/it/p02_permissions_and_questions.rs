@@ -386,6 +386,7 @@ async fn create_session_at(env: &E2eEnv, workdir: &Path, agent: &str) -> Session
 
 #[tokio::test]
 async fn batch_scheduling_leaves_other_sessions_free_during_shell() {
+    use hya_native_v3_wire::domain::Event;
     use std::os::unix::fs::PermissionsExt as _;
 
     let fixture = TempDir::new("batch-shell");
@@ -433,16 +434,17 @@ exec git "$@"
             "shell batch",
             vec![
                 hya_e2e::ScriptStep::ToolCalls(vec![
-                    ("write".into(), json!({"path": "input.txt", "content": "ready"})),
                     ("bash".into(), json!({
-                        "command": "test -f input.txt && touch first; while [ ! -f second ]; do sleep 0.02; done; printf first-finished > output.txt",
+                        "command": "touch first; while [ ! -f second ] || [ ! -f input.txt ]; do sleep 0.02; done; printf first-%s finished",
                         "timeout": 10,
                     })),
                     ("shell".into(), json!({
                         "command": "while [ ! -f first ]; do sleep 0.02; done; touch second",
                         "timeout": 10,
                     })),
-                    ("read".into(), json!({"path": "output.txt"})),
+                    // Both shells must overlap, and the independent write must run before they finish.
+                    ("write".into(), json!({"path": "input.txt", "content": "batch-input"})),
+                    ("read".into(), json!({"path": "input.txt"})),
                 ]),
                 text_step("batch done"),
             ],
@@ -489,10 +491,21 @@ exec git "$@"
     env.prompt(batch, "shell batch").await.unwrap();
     assert!(fake_requests_from(&env.fake_requests().unwrap(), before).contains("first-finished"));
     let events = env.events(batch, None).await.unwrap();
+    let read = events
+        .iter()
+        .find_map(|e| match &e.event {
+            Event::ToolCallRequested { call, name, .. } if name.as_str() == "read" => Some(*call),
+            _ => None,
+        })
+        .expect("read requested");
+    assert!(events.iter().any(|e| matches!(
+        &e.event,
+        Event::ToolResult { call, output, .. } if *call == read && output.to_string().contains("batch-input")
+    )), "{events:?}");
     assert!(
         events
             .iter()
-            .all(|e| !matches!(e.event, hya_native_v3_wire::domain::Event::ToolError { .. })),
+            .all(|e| !matches!(e.event, Event::ToolError { .. })),
         "{events:?}"
     );
     assert!(!git_log.exists(), "daemon ran a Bash Git snapshot");

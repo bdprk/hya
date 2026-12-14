@@ -823,6 +823,7 @@ mod views {
                         path: utf8(f.path)?,
                         before: WireField::from_wire(atts, f.before)?,
                         observed: f.observed,
+                        pinned: f.pinned,
                     })
                 })
                 .collect::<Result<_>>()?,
@@ -882,9 +883,9 @@ wire_fields! {
         p::event::ViewRef => ViewRef { cut, request_sha256 },
         p::event::StepCut => StepCut { through_part, kept_head },
         p::TodoItem => TodoItem { id, content, status },
-        p::revert::FileChange => FileChange { path, before, observed },
+        p::revert::FileChange => FileChange { path, before, observed, pinned },
         p::event::FileStamp => FileStamp { path, mtime_ns, size },
-        p::revert::FileRestore => FileRestore { path, restored, saved, observed, error },
+        p::revert::FileRestore => FileRestore { path, restored, saved, observed, error, pinned },
     ];
 }
 

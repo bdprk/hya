@@ -6,7 +6,7 @@
 //! - single-turn kernel Rewrite step folding (`T2.53`),
 //! - Bash timeout and process-group cleanup (full + `--bare`) and large-output spill path,
 //! - one-shot `hya exec` suppresses background `hya/session-title` auto-titling,
-//! - tool processes do not outlive a `SIGKILL`ed `hya exec` (T2.65, Linux).
+//! - tool processes do not outlive a `SIGKILL`ed `hya exec` (T2.65, Linux and macOS).
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::process::Output;
@@ -448,7 +448,13 @@ async fn exec_bash_timeout_and_spilled_output() -> Result<(), Box<dyn std::error
     );
     assert_eq!(
         spilled.parent(),
-        Some(env.backend.project().join(".hya/tool-output").as_path())
+        Some(
+            env.backend
+                .project()
+                .canonicalize()?
+                .join(".hya/tool-output")
+                .as_path()
+        )
     );
     assert_eq!(std::fs::read(spilled)?, vec![b'x'; 60000]);
 
@@ -502,15 +508,16 @@ async fn exec_suppresses_auto_title_on_root_session() {
 }
 
 /// A process a test started, identified by PID and start time.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy, Debug)]
 struct Proc {
     pid: u32,
     start: u64,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Proc {
+    #[cfg(target_os = "linux")]
     /// `/proc/<pid>/stat`: state, parent, and start time.
     fn stat(pid: u32) -> Option<(char, u32, u64)> {
         let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -518,6 +525,35 @@ impl Proc {
         let state = f.next()?.chars().next()?;
         let parent = f.next()?.parse().ok()?;
         Some((state, parent, f.nth(17)?.parse().ok()?))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn stat(pid: u32) -> Option<(char, u32, u64)> {
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+        let len = size_of::<libc::proc_bsdinfo>() as i32;
+        // SAFETY: the result is read only when proc_pidinfo filled the entire buffer.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid as i32,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                len,
+            )
+        };
+        if n != len {
+            return None;
+        }
+        let info = unsafe { info.assume_init() };
+        Some((
+            if info.pbi_status == libc::SZOMB {
+                'Z'
+            } else {
+                'R'
+            },
+            info.pbi_ppid,
+            info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+        ))
     }
 
     fn new(pid: u32) -> Option<Self> {
@@ -537,10 +573,10 @@ impl Proc {
 }
 
 /// Kills the processes a test started if it fails before they are gone.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Reap(Vec<Proc>);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for Reap {
     fn drop(&mut self) {
         self.0.iter().for_each(|p| p.kill());
@@ -548,6 +584,25 @@ impl Drop for Reap {
 }
 
 /// The `hya __reap-tools` watchdog that hya process `parent` started.
+#[cfg(target_os = "macos")]
+fn watchdog_of(parent: u32) -> Option<Proc> {
+    let ps = std::process::Command::new("/bin/ps")
+        .args(["-axww", "-o", "pid=,ppid=,command="])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&ps.stdout)
+        .lines()
+        .find_map(|line| {
+            let mut cols = line.split_whitespace();
+            let pid = cols.next()?.parse().ok()?;
+            if cols.next()?.parse::<u32>().ok()? != parent {
+                return None;
+            }
+            let (_, owner) = line.rsplit_once(" __reap-tools ")?;
+            (owner.split(':').nth(1)?.parse::<u32>().ok()? == parent).then(|| Proc::new(pid))?
+        })
+}
+
 #[cfg(target_os = "linux")]
 fn watchdog_of(parent: u32) -> Option<Proc> {
     std::fs::read_dir("/proc").ok()?.flatten().find_map(|e| {
@@ -571,7 +626,7 @@ fn watchdog_of(parent: u32) -> Option<Proc> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn until(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
     let end = std::time::Instant::now() + Duration::from_secs(secs);
     while !ok() {
@@ -583,7 +638,7 @@ async fn until(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
 /// Starts `hya exec` whose model runs a background job, a `tty` job, and a
 /// foreground command that also starts a `setsid` grandchild, all sleeping.
 /// Returns the `hya exec` child and the four tool processes once they run.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn exec_with_tools(env: &HeadlessEnv, db: &str) -> (tokio::process::Child, Vec<Proc>) {
     let mut cmd = env.exec_command(db);
     cmd.args(["--json", "start the tools"])
@@ -604,12 +659,12 @@ async fn exec_with_tools(env: &HeadlessEnv, db: &str) -> (tokio::process::Child,
     (hya, procs)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn tool_script(db: &str) -> Vec<ScriptStep> {
     vec![
         tool_step(
             "bash",
-            json!({"command": format!("echo $$ > {db}-job.pid; exec sleep 300"), "background": true}),
+            json!({"command": format!(r#"printf '%s' "$HYA_TOOL_OWNER" > {db}-owner; echo $$ > {db}-job.pid; exec sleep 300"#), "background": true}),
         ),
         tool_step(
             "bash",
@@ -618,7 +673,7 @@ fn tool_script(db: &str) -> Vec<ScriptStep> {
         ),
         tool_step(
             "bash",
-            json!({"command": format!("setsid sh -c 'echo $$ > {db}-escaped.pid; exec sleep 300' & echo $$ > {db}-fg.pid; exec sleep 300"), "timeout": 600}),
+            json!({"command": format!(r#"python3 -c 'import os; os.setsid(); open("{db}-escaped.pid", "w").write(str(os.getpid())); os.execlp("sleep", "sleep", "300")' & echo $$ > {db}-fg.pid; exec sleep 300"#), "timeout": 600}),
         ),
     ]
 }
@@ -626,7 +681,7 @@ fn tool_script(db: &str) -> Vec<ScriptStep> {
 /// T2.65 — `SIGKILL` of `hya exec` mid-turn: its watchdog stops the foreground
 /// command, a `setsid` grandchild, a background job, and a `tty` job at once.
 /// When the watchdog dies too, startup sweeping still cleans up the orphans.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn killed_exec_leaves_no_tool_processes() {
     let mut steps = tool_script("dies");
@@ -664,12 +719,9 @@ async fn killed_exec_leaves_no_tool_processes() {
     reap.0.push(watchdog);
     // Read the marker while the owner is alive. Any concurrent hya start can
     // legitimately sweep these tools once the owner has exited.
-    let owner = std::fs::read(format!("/proc/{}/environ", procs[0].pid))
-        .expect("read tool environment")
-        .split(|&b| b == 0)
-        .find_map(|v| v.strip_prefix(b"HYA_TOOL_OWNER=").map(<[u8]>::to_vec))
-        .expect("tool process carries HYA_TOOL_OWNER");
-    let owner = String::from_utf8(owner).expect("utf-8 marker");
+    let owner = env
+        .read_project_file("both-owner")
+        .expect("tool owner marker");
     assert!(
         owner.split(':').nth(1) == Some(pid.to_string().as_str()),
         "{owner}"
@@ -705,7 +757,7 @@ async fn killed_exec_leaves_no_tool_processes() {
 }
 
 /// T2.65 — A hangup drains a finite job like SIGTERM and leaves services running.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn hangup_ends_headless_job_wait() {
     for sig in [libc::SIGTERM, libc::SIGHUP] {
@@ -780,9 +832,15 @@ async fn hangup_ends_headless_job_wait() {
 }
 
 /// T2.65 — A service keeps serving after headless exit and a startup sweep.
-#[cfg(all(target_os = "linux", debug_assertions))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), debug_assertions))]
 #[tokio::test]
 async fn service_survives_headless_exit_and_startup_sweep() {
+    // Use our test executable as the marked control. macOS hides the
+    // environment of system executables such as /bin/sleep.
+    if std::env::var_os("HYA_E2E_SWEEP_CONTROL").is_some() {
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
     let env = E2eEnvBuilder::new()
         .route(
             ROOT,
@@ -811,7 +869,7 @@ async fn service_survives_headless_exit_and_startup_sweep() {
         .unwrap();
     std::fs::write(
         env.project_path("serve.py"),
-        "from http.server import HTTPServer, SimpleHTTPRequestHandler\n\
+        "import os\nassert 'HYA_TOOL_OWNER' not in os.environ\nfrom http.server import HTTPServer, SimpleHTTPRequestHandler\n\
          server = HTTPServer(('127.0.0.1', 0), SimpleHTTPRequestHandler)\n\
          with open('port', 'w') as port: port.write(str(server.server_port))\n\
          server.serve_forever()\n",
@@ -827,14 +885,18 @@ async fn service_survives_headless_exit_and_startup_sweep() {
         .unwrap();
     let parent = Proc::new(marker_owner.id().unwrap()).unwrap();
     let mut cmd = env.exec_command("service.db");
+    #[cfg(target_os = "linux")]
     let ns = std::fs::read_link("/proc/self/ns/pid").unwrap();
-    let ns = ns.to_str().unwrap().strip_prefix("pid:[").unwrap();
-    let inherited = format!(
-        "{}:{}:{}",
-        ns.trim_end_matches(']'),
-        parent.pid,
-        parent.start
-    );
+    #[cfg(target_os = "linux")]
+    let namespace = ns
+        .to_str()
+        .unwrap()
+        .strip_prefix("pid:[")
+        .unwrap()
+        .trim_end_matches(']');
+    #[cfg(target_os = "macos")]
+    let namespace = "0";
+    let inherited = format!("{namespace}:{}:{}", parent.pid, parent.start);
     cmd.env("HYA_TOOL_OWNER", &inherited)
         .args(["--json", "start a service"]);
     let out = tokio::time::timeout(Duration::from_secs(15), cmd.output()).await;
@@ -870,13 +932,6 @@ async fn service_survives_headless_exit_and_startup_sweep() {
     let service = service.expect("recorded service still exists");
     let pid = service.pid as libc::pid_t;
     assert_eq!(unsafe { libc::getsid(pid) }, pid);
-    let vars = std::fs::read(format!("/proc/{}/environ", service.pid)).unwrap();
-    assert!(
-        !vars
-            .split(|&b| b == 0)
-            .any(|v| v.starts_with(b"HYA_TOOL_OWNER="))
-    );
-
     let port = env.read_project_file("port").unwrap();
     let probe = || async {
         assert!(service.running());
@@ -899,8 +954,10 @@ async fn service_survives_headless_exit_and_startup_sweep() {
     // the inherited marker proves the startup sweep ran before the final probe.
     marker_owner.kill().await.unwrap();
     let owner = env.read_project_file("owner").unwrap();
-    let mut control = tokio::process::Command::new("sleep")
-        .arg("300")
+    let mut control = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .arg("service_survives_headless_exit_and_startup_sweep")
+        .env("HYA_E2E_SWEEP_CONTROL", "1")
+        .stdout(std::process::Stdio::null())
         .env("HYA_TOOL_OWNER", &inherited)
         .kill_on_drop(true)
         .spawn()
@@ -987,7 +1044,7 @@ async fn finite_job_completion_continues_headless_run() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn foreground_leftover_warns_and_is_reaped_on_exit() {
     let env = E2eEnvBuilder::new()

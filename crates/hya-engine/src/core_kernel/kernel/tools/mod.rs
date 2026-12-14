@@ -2,6 +2,8 @@
 
 mod bash;
 pub mod blocking_mutation;
+#[cfg(target_os = "macos")]
+mod darwin;
 mod grep;
 mod job;
 #[cfg(unix)]
@@ -17,10 +19,11 @@ pub use grep::with_grep_policy;
 pub use hya_native_v3_wire::domain::context::TODO_TOOL as TODO;
 
 use crate::core_kernel::output_cap::cap_tool_output_with_policy;
-use crate::tool::effects::{EffectClass, EffectsFn, Exclusivity, ToolCallEffects};
+use crate::tool::effects::{EffectClass, EffectsFn, Exclusivity, ToolCallEffects, WriteTracking};
 use crate::tool::handle::{HandleError, HandleRef, SchemeRegistry, WriteHandleOutcome};
 use crate::tool::path::{absolutize, display_path, normalize, resolve_file};
 use crate::tool::tool::obj_schema;
+use crate::tool::tool_host::FileWrite;
 use crate::tool::{
     Action, AliasVisibility, ProjectScope, ResolvedTool, Resource, SkillCatalogOrigin, Tool,
     ToolCtx, ToolError, ToolPermission, ToolRegistry, ToolResultPolicy,
@@ -61,6 +64,22 @@ enum StdTool {
 }
 
 impl Tool for StdTool {
+    fn write_tracking(&self, effects: &ToolCallEffects) -> WriteTracking {
+        use crate::tool::effects::ResourceKey;
+        match self {
+            Self::Write
+                if effects
+                    .write_set
+                    .iter()
+                    .any(|key| matches!(key, ResourceKey::Path(path) if path.exists())) =>
+            {
+                WriteTracking::Opened
+            }
+            Self::Edit | Self::Write => WriteTracking::Changed,
+            _ => WriteTracking::Untracked,
+        }
+    }
+
     fn name(&self) -> &str {
         match self {
             Self::Read => "read",
@@ -110,11 +129,8 @@ impl Tool for StdTool {
             ),
             Self::Bash => closed(
                 BASH,
-                &format!(
-                    "Run `bash -c` in the workdir (`sh -c` fallback). Use these limits if other tool notes differ. A foreground timeout (default {}s) kills the process group and returns captured output. Set `timeout` higher for long commands. On Linux leftover children stop at hya exit. Above 12,000 bytes see the first 4,000 and last 8,000 plus the full log path. Use `background: true` to overlap long commands with independent work. Check completion via notice or `job` wait before relying on results. Headless waits for finite jobs, up to the final window if budgeted. To outlive headless exit set `background: true, service: true` and check readiness separately.",
-                    bash::DEFAULT_TIMEOUT_SECS
-                ),
-                json!({"command": {"type": "string", "description": "Shell command"}, "timeout": {"type": "integer", "minimum": 1, "maximum": 86_400, "description": format!("Seconds (foreground default {}). The run budget can shorten it. Omit with service: true.", bash::DEFAULT_TIMEOUT_SECS)}, "cwd": {"type": "string", "description": "Optional working directory relative to the session workdir or absolute"}, "background": {"type": "boolean", "description": "Return a job id and log in `.hya/jobs/` at once (default false)"}, "service": {"type": "boolean", "description": "Survive headless exit. Requires background: true. Omit tty and timeout."}, "notify": {"type": "string", "description": "Background only: regex for output lines to notify on"}, "tty": {"type": "boolean", "description": "Finite background jobs only: enable job input in a terminal (default false)"}}),
+                "Run `bash -c` in the workdir (`sh -c` fallback). Foreground calls return when the shell exits. On Linux and macOS, leftover children stop when hya exits. A timeout kills the process group and returns captured output. Output above 30,000 bytes shows the first 10,000 and last 20,000 bytes plus the full output path. `background: true` returns a job id and a log under `.hya/jobs/`. Headless waits for finite jobs and delivers completion notices, up to the final window when budgeted. For a server or watcher that must survive headless exit, set `background: true, service: true`. Check readiness in a separate foreground call, for example by curling its port. Manage jobs with `job`.",
+                json!({"command": {"type": "string", "description": "Shell command"}, "timeout": {"type": "integer", "minimum": 1, "maximum": 86_400, "description": format!("Seconds (foreground default {}). The run budget can shorten it. Optional for finite jobs. Omit with service: true.", bash::DEFAULT_TIMEOUT_SECS)}, "cwd": {"type": "string", "description": "Optional working directory relative to the session workdir or absolute"}, "background": {"type": "boolean", "description": "Run as a background job and return at once (default false)"}, "service": {"type": "boolean", "description": "Survive headless exit. Requires background: true. Omit tty and timeout."}, "notify": {"type": "string", "description": "Background only: regex for output lines to notify on"}, "tty": {"type": "boolean", "description": "Finite background jobs only: enable job input in a terminal (default false)"}}),
                 &["command"],
             ),
             Self::Job => closed(
@@ -129,39 +145,17 @@ impl Tool for StdTool {
                 json!({"pattern": {"type": "string", "description": "Literal text when literal: true; otherwise Rust regex (no look-around or backreferences)."}, "path": {"type": "string", "description": "File or directory to search; defaults to the working directory"}, "glob": {"type": "string", "maxLength": 4096, "description": "File path filter (e.g. **/*.rs); prefix with ! to exclude"}, "ignoreCase": {"type": "boolean", "description": "Match without regard to letter case"}, "literal": {"type": "boolean", "description": "Treat the pattern as literal text"}, "context": {"type": "integer", "minimum": 0, "maximum": 5, "description": "Context lines around each match (0-5, default 0)"}, "limit": {"type": "integer", "minimum": 1, "description": "Maximum matched lines to return (1-200, default 50)"}}),
                 &["pattern"],
             ),
-            Self::Todo => closed(
-                TODO,
-                r##"Record checkable completion criteria and verified facts that must survive context rewrites. Every ops item requires "op". Use add with content and optional status (default pending), edit or status with id and content or status or both, remove with id. Update only changed items. Operations apply atomically in order and return the list with ids. Read it with {"ops":[]}. Examples: {"ops":[{"op":"add","content":"report.json exists and validates"}]}, {"ops":[{"op":"status","id":"#1","status":"completed"}]}."##,
-                json!({"ops": {"type": "array", "items": {
-                    "type": "object",
-                    "properties": {
-                        "op": {"type": "string", "enum": ["add", "edit", "status", "remove"]},
-                        "id": {"type": "string", "description": "Item id from the todo list"},
-                        "content": {"type": "string", "pattern": r"\S"},
-                        "status": {"type": "string", "enum": ["pending", "in_progress", "blocked", "completed"]}
-                    },
-                    "required": ["op"],
-                    "additionalProperties": false,
-                    "oneOf": [
-                        {
-                            "properties": {"op": {"const": "add"}, "content": {}, "status": {}},
-                            "required": ["content"],
-                            "additionalProperties": false
-                        },
-                        {
-                            "properties": {"op": {"enum": ["edit", "status"]}},
-                            "required": ["id"],
-                            "anyOf": [{"required": ["content"]}, {"required": ["status"]}]
-                        },
-                        {
-                            "properties": {"op": {"const": "remove"}, "id": {}},
-                            "required": ["id"],
-                            "additionalProperties": false
-                        }
-                    ]
-                }}}),
-                &["ops"],
-            ),
+            Self::Todo => {
+                let id = json!({"type": "string", "description": "Item id from the todo list"});
+                let content = json!({"type": "string", "pattern": r"\S"});
+                let status = json!({"type": "string", "enum": ["pending", "in_progress", "blocked", "completed"]});
+                closed(
+                    TODO,
+                    "Record checkable completion criteria (observable end states, e.g. \"report.json exists and validates\") and verified facts needed after earlier context is folded. Survives rewrites verbatim. Update statuses as they change and leave accurate items as written. Add takes content and optional status (pending by default). Edit and status take id and content, status, or both. Remove takes id. Operations apply atomically in order and return the full list with ids; pass empty ops to read it. Examples: {\"ops\":[{\"op\":\"add\",\"content\":\"report.json exists and validates\"}]}, {\"ops\":[{\"op\":\"status\",\"id\":\"#1\",\"status\":\"completed\"}]}, {\"ops\":[{\"op\":\"remove\",\"id\":\"#1\"}]}.",
+                    json!({"ops": {"type": "array", "items": {"type": "object", "oneOf": [{"properties": {"op": {"const": "add"}, "content": content, "status": status}, "required": ["op", "content"], "additionalProperties": false}, {"properties": {"op": {"enum": ["edit", "status"]}, "id": id, "content": content, "status": status}, "required": ["op", "id"], "anyOf": [{"required": ["content"]}, {"required": ["status"]}], "additionalProperties": false}, {"properties": {"op": {"const": "remove"}, "id": id}, "required": ["op", "id"], "additionalProperties": false}]}}}),
+                    &["ops"],
+                )
+            }
             Self::Rewrite => obj_schema(
                 REWRITE,
                 "Fold earlier steps before this call behind a compaction marker while keeping prior user messages, your todo list, and your summary (as your own text, not an observation).",
@@ -380,19 +374,25 @@ async fn post_write_norm(
     is_handle: bool,
     out: &mut String,
     meta: &mut Value,
-) -> Result<Option<Vec<u8>>, ToolError> {
+) -> Result<(Option<Vec<u8>>, bool), ToolError> {
     let Some(p) = (!is_handle)
         .then_some(ctx.post_write.as_ref())
         .flatten()
         .filter(|p| !p.is_empty())
     else {
-        return Ok(None);
+        return Ok((None, false));
     };
+    let job_running = ctx
+        .session
+        .is_some_and(|s| crate::tool::jobs::hub().running(s) > 0);
     let res = crate::tool::tool_host::with_post_write_cancel(
         &ctx.cancel,
         p.normalize(&ctx.workdir, file),
     )
     .await;
+    if job_running && res.modified {
+        write_recorder()(file.to_owned(), FileWrite::NormalizedDuringJob);
+    }
     check_cancel(ctx)?;
     meta["postWriteNormalized"] = json!(true);
     if !res.warnings.is_empty() {
@@ -401,7 +401,7 @@ async fn post_write_norm(
         }
         meta["warnings"] = json!(res.warnings);
     }
-    Ok(tokio::fs::read(file).await.ok())
+    Ok((tokio::fs::read(file).await.ok(), res.modified))
 }
 
 #[derive(Deserialize)]
@@ -409,6 +409,21 @@ async fn post_write_norm(
 struct WriteArgs {
     path: String,
     content: String,
+}
+
+// Truncation already changes a file, even when a later write fails.
+fn write_recorder() -> impl FnOnce(PathBuf, FileWrite) {
+    let written = crate::tool::tool_host::CONTEXT
+        .try_with(|m| m.written.clone())
+        .ok();
+    move |path, state| {
+        if let Some(files) = written {
+            files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(path, state);
+        }
+    }
 }
 
 async fn exec_write(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
@@ -446,10 +461,15 @@ async fn exec_write(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
         );
     }
     let (file, is_handle) = resolve_mut_target(ctx, &path).await?;
+    let job_running = ctx
+        .session
+        .is_some_and(|s| crate::tool::jobs::hub().running(s) > 0);
     let (ef, text) = (file.clone(), content);
+    let record_write = write_recorder();
     let (existed, content) = blocking_mutation::spawn(move || {
         match OpenOptions::new().write(true).truncate(true).open(&ef) {
             Ok(mut f) => {
+                record_write(ef, FileWrite::Opened);
                 f.write_all(text.as_bytes())?;
                 Ok((true, text))
             }
@@ -457,7 +477,9 @@ async fn exec_write(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
                 if let Some(p) = ef.parent() {
                     fs::create_dir_all(p)?;
                 }
-                fs::write(ef, &text)?;
+                let mut f = fs::File::create(&ef)?;
+                record_write(ef, FileWrite::Opened);
+                f.write_all(text.as_bytes())?;
                 Ok((false, text))
             }
             Err(e) => Err(ToolError::Io(e)),
@@ -475,7 +497,7 @@ async fn exec_write(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
         meta["handle"] = json!(title);
     }
     let mut warn_out = String::new();
-    let raw = post_write_norm(ctx, &file, is_handle, &mut warn_out, &mut meta).await?;
+    let (raw, modified) = post_write_norm(ctx, &file, is_handle, &mut warn_out, &mut meta).await?;
     let bytes = raw.as_ref().map_or(content.len(), Vec::len);
     meta["bytes"] = json!(bytes);
     let mut out = format!("Wrote {bytes} bytes to {title}.");
@@ -486,6 +508,9 @@ async fn exec_write(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
         out.push_str(&format!(
             "\n\nThe file on disk differs from the content you sent:\n<content>\n{t}\n</content>"
         ));
+    }
+    if job_running && existed && !modified {
+        write_recorder()(file, FileWrite::Overwritten(content));
     }
     out.push_str(&warn_out);
     cap(
@@ -512,6 +537,7 @@ async fn exec_edit(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
     ensure!(!old.is_empty(), "`old` must be non-empty");
     let (file, is_handle) = resolve_mut_target(ctx, &path).await?;
     let (ef, ep, cancel) = (file.clone(), path.clone(), ctx.cancel.clone());
+    let record_write = write_recorder();
     let (mut bytes, start, old, new) = blocking_mutation::spawn(move || {
         let mut text = fs::read_to_string(&ef)?;
         let ch = old
@@ -539,7 +565,9 @@ async fn exec_edit(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
-        fs::write(ef, &text)?;
+        let mut f = fs::File::create(&ef)?;
+        record_write(ef, FileWrite::Opened);
+        f.write_all(text.as_bytes())?;
         Ok((text.len(), start, old, new))
     })
     .await
@@ -566,7 +594,7 @@ async fn exec_edit(ctx: &ToolCtx, input: Value) -> Result<Value, ToolError> {
     if is_handle {
         meta["handle"] = json!(title);
     }
-    if let Some(b) = post_write_norm(ctx, &file, is_handle, &mut out, &mut meta).await? {
+    if let (Some(b), _) = post_write_norm(ctx, &file, is_handle, &mut out, &mut meta).await? {
         bytes = b.len();
         meta["bytes"] = json!(bytes);
     }
@@ -613,9 +641,7 @@ pub(in crate::core_kernel::kernel) fn apply_todo(
             Some(_) => Err(ToolError::Input(OP_HINT.into())),
         };
         let (op, id, content) = (
-            str_opt(&mut o, "op")?.ok_or_else(|| ToolError::Input(
-                r##"missing `op` in a todo item. Use add, edit, status or remove, e.g. {"op":"add","content":"tests pass"} or {"op":"status","id":"#1","status":"completed"}"##.into(),
-            ))?,
+            str_opt(&mut o, "op")?,
             str_opt(&mut o, "id")?,
             str_opt(&mut o, "content")?,
         );
@@ -627,8 +653,8 @@ pub(in crate::core_kernel::kernel) fn apply_todo(
             })
             .transpose()?;
         ensure!(o.is_empty(), "{OP_HINT}");
-        match (op.as_str(), id, content, status) {
-            ("add", None, Some(c), s) => {
+        match (op.as_deref(), id, content, status) {
+            (Some("add"), None, Some(c), s) => {
                 last_id = last_id
                     .checked_add(1)
                     .ok_or_else(|| ToolError::Input("no todo ids available".into()))?;
@@ -638,7 +664,7 @@ pub(in crate::core_kernel::kernel) fn apply_todo(
                     status: s.unwrap_or(TodoStatus::Pending),
                 });
             }
-            ("edit" | "status", Some(id), c, s) => {
+            (Some("edit" | "status"), Some(id), c, s) => {
                 ensure!(
                     c.is_some() || s.is_some(),
                     "todo edit or status requires content or status; {OP_HINT}"
@@ -651,7 +677,7 @@ pub(in crate::core_kernel::kernel) fn apply_todo(
                     items[i].status = s;
                 }
             }
-            ("remove", Some(id), None, None) => {
+            (Some("remove"), Some(id), None, None) => {
                 items.remove(find(&items, &id)?);
             }
             _ => return Err(ToolError::Input(OP_HINT.into())),
@@ -738,22 +764,6 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[test]
-    fn todo_items_advertise_the_operation_and_explain_missing_updates() {
-        let schema = todo_schema();
-        let item = &schema.input_schema["properties"]["ops"]["items"];
-        assert_eq!(item["required"], json!(["op"]));
-        assert_eq!(
-            item["properties"]["op"]["enum"],
-            json!(["add", "edit", "status", "remove"])
-        );
-        let error = apply_todo(json!({"ops":[{"id":"#1","status":"completed"}]}), &[], 0)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("missing `op`"), "{error}");
-        assert!(error.contains(r#""op":"status""#), "{error}");
-    }
-
-    #[test]
     fn todo_ops_apply_and_validate() {
         let items = apply_todo(
             json!({"ops": [
@@ -783,6 +793,25 @@ mod tests {
             apply_todo(json!({"ops":[{"op":"edit","id":"1"}]}), &items, 1),
             Err(ToolError::Input(_))
         ));
+    }
+
+    #[test]
+    fn shell_can_overlap_file_creation_but_not_an_ambiguous_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let wd = dir.path();
+        let tools = standard_registry();
+        let command = crate::tool::effects::bash_effects(&json!({"command":"true"}), wd);
+        let write = tools.resolve("write").unwrap();
+        let input = json!({"path":"a.txt", "content":"original"});
+        for exists in [false, true] {
+            if exists {
+                fs::write(wd.join("a.txt"), "original").unwrap();
+            }
+            let effect = write.call_effects(&input, wd);
+            for (a, b) in [(&command, &effect), (&effect, &command)] {
+                assert_eq!(ToolCallEffects::waits_for_earlier(Some(a), Some(b)), exists);
+            }
+        }
     }
 
     #[tokio::test]

@@ -646,12 +646,14 @@ impl PreparedCatalog {
         Ok(doc)
     }
     #[must_use]
-    pub fn without_native_library_payload(mut self) -> Self {
-        // The indexes describe the manifest. Only the serialized catalog and
-        // the library resource hold the binary.
-        self.bytes = Vec::new();
-        strip_native_library_payload(Arc::make_mut(&mut self.bundle));
-        self
+    pub fn without_native_library_payload(&self) -> Self {
+        let mut doc = catalog_from_bundle(
+            without_native_library_payload(self.bundle.as_ref()),
+            Vec::new(),
+            self.digest.clone(),
+        );
+        doc.trust_tier = self.trust_tier;
+        doc
     }
 }
 
@@ -996,22 +998,18 @@ pub fn without_binary_payloads(b: &Bundle) -> Bundle {
 }
 pub fn without_native_library_payload(b: &Bundle) -> Bundle {
     let mut b = b.clone();
-    strip_native_library_payload(&mut b);
-    b
-}
-
-fn strip_native_library_payload(b: &mut Bundle) {
     if let Some(lib) = b
         .runtime
         .as_ref()
         .filter(|r| r.kind == PreparedRuntimeKind::Native)
-        .and_then(|r| r.library.as_deref())
+        .and_then(|r| r.library.clone())
     {
         b.extensions
             .iter_mut()
             .filter(|r| r.source_path == lib)
             .for_each(|r| r.binary_base64 = None);
     }
+    b
 }
 pub fn default_native_cache_dir() -> PathBuf {
     crate::version::paths::data_dir()
