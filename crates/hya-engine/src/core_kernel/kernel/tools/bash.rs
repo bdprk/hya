@@ -26,8 +26,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 
 pub(super) const DEFAULT_TIMEOUT_SECS: u64 = 120;
-const MAX_OUT: u64 = 12_000;
-const HEAD_OUT: u64 = 4_000;
+const MAX_OUT: u64 = 30_000;
+const HEAD_OUT: u64 = 10_000;
 const TAIL_OUT: u64 = MAX_OUT - HEAD_OUT;
 /// Foreground output kept on disk; a command that writes more is stopped.
 const MAX_CAPTURE: u64 = 64 << 20;
@@ -470,10 +470,9 @@ fn read_output(path: &Path, len: u64, capped: bool) -> io::Result<String> {
     buf.clear();
     f.seek(SeekFrom::Start(len - TAIL_OUT))?;
     f.take(TAIL_OUT).read_to_end(&mut buf)?;
-    let omitted = len - MAX_OUT;
     Ok(format!(
-        "{head}\n[… {omitted} byte{} omitted here. {} {len} bytes are in {}. Search it with `grep`, or print a part with `sed -n` or `tail -c`.]\n{}",
-        if omitted == 1 { "" } else { "s" },
+        "{head}\n[… {} bytes omitted here. {} {len} bytes are in {}. Search it with `grep`, or print a part with `sed -n` or `tail -c`.]\n{}",
+        len - MAX_OUT,
         if capped { "The first" } else { "All" },
         quoted(path),
         String::from_utf8_lossy(&buf)

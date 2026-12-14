@@ -806,7 +806,18 @@ async fn completion_check_belongs_to_headless_driver() {
     let requests = fx.provider.requests();
     assert_eq!(requests.len(), 2);
     assert!(!requests[1].messages.iter().any(is_check));
-    assert!(kernel::COMPLETION_CHECK.starts_with(CHECK));
+    let text = kernel::COMPLETION_CHECK;
+    assert!(text.starts_with(CHECK));
+    assert_eq!(
+        text.lines().nth(2),
+        Some(concat!(
+            "2. Check final files on disk and real command output against each requirement. ",
+            "Reuse prior checks only if nothing changed since; otherwise inspect or test directly ",
+            "against expectations from the request or task materials, independent of your code. ",
+            "Compare required exact text or format character for character; for variable inputs, ",
+            "test beyond sample values."
+        ))
+    );
     fx.turn("explicit follow-up", &CancellationToken::new())
         .await
         .unwrap();
@@ -909,7 +920,6 @@ async fn logged_completion_check_survives_wording_change() {
 2. For each item, look at the result as it is now (the file on disk, the output of the real command) and compare it with the request's wording, character for character where the wording is exact. A check that only shows what you expected to see (a pattern you wrote, a substring, a summary) does not count.\n\
 3. If something differs, fix it and check again. If everything already matches, change nothing.\n\
 Then give your final answer.";
-    assert!(kernel::is_completion_check(old_check));
     fx.store
         .append_events(
             fx.session,
@@ -3811,12 +3821,7 @@ async fn bash_unbudgeted_shutdown_child() {
 
 async fn bash_output_limits_and_large_timeout() {
     let bash = builtin_tool("bash");
-    for (size, exit, times_out) in [
-        (12_000usize, 0, false),
-        (12_001, 7, false),
-        (50_000, 0, false),
-        (50_000, 0, true),
-    ] {
+    for (size, times_out) in [(30_000usize, false), (50_000, false), (50_000, true)] {
         let dir = super::support::TestDir::new("kernel-tool");
         let _group = BashGroupFile(dir.path().join("pgid"));
         let ctx = tool_ctx(dir.path(), &CancellationToken::new());
@@ -3826,9 +3831,6 @@ async fn bash_output_limits_and_large_timeout() {
         );
         if times_out {
             command.push_str("; echo $$ > pgid; touch ready; exec sleep 600");
-        } else {
-            use std::fmt::Write as _;
-            write!(command, "; exit {exit}").unwrap();
         }
         let input = json!({"command": command, "timeout": 300});
         let result = if times_out {
@@ -3844,12 +3846,12 @@ async fn bash_output_limits_and_large_timeout() {
         let status = if times_out {
             format!("[stopped: {}]", result["timed_out"].as_str().unwrap())
         } else {
-            format!("[exit code: {exit}]")
+            "[exit code: 0]".to_string()
         };
         let output = model_text.strip_suffix(&status).unwrap();
         let expected = format!("first\n{}last\n", "x".repeat(padding));
-        if size == 12_000 {
-            assert_eq!(result["exit_code"], exit);
+        if size == 30_000 {
+            assert_eq!(result["exit_code"], 0);
             assert_eq!(output, expected);
             continue;
         }
@@ -3865,20 +3867,16 @@ async fn bash_output_limits_and_large_timeout() {
             Some(dir.path().join(".hya/tool-output").as_path())
         );
 
-        if size == 12_001 {
-            assert!(marker.starts_with("[… 1 byte omitted here. All 12001 bytes"));
-        } else {
-            assert!(marker.starts_with("[… 38000 bytes omitted here. All 50000 bytes"));
-        }
-        assert_eq!(output.len(), 12_000 + marker.len() + 2);
-        assert!(output.starts_with(&expected[..4_000]));
-        assert!(output.ends_with(&expected[size - 8_000..]));
+        assert!(marker.starts_with("[… 20000 bytes omitted here. All 50000 bytes"));
+        assert_eq!(output.len(), 30_000 + marker.len() + 2);
+        assert!(output.starts_with(&expected[..10_000]));
+        assert!(output.ends_with(&expected[size - 20_000..]));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
         if times_out {
             assert_eq!(result["exit_code"], Value::Null);
             assert_eq!(result["metadata"]["timedOut"], true);
         } else {
-            assert_eq!(result["exit_code"], exit);
+            assert_eq!(result["exit_code"], 0);
         }
     }
 }

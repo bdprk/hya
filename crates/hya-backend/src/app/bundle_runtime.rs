@@ -986,10 +986,19 @@ pub(crate) async fn prepare_source(
                             ))
                         })?
                         .to_string();
-                    let canonical =
-                        format!("{}__mcp__{}__{local}", bundle.namespace(), res.local_id);
-                    let named: Arc<dyn Tool> =
-                        Arc::new(NamedTool::new(canonical.clone(), tool.clone()));
+                    // Batch authorization derives the bridge identity from the bundle name.
+                    let qualify = |name: &str| {
+                        format!("{}__mcp__{}__{name}", bundle.namespace(), res.local_id)
+                    };
+                    let canonical = qualify(&local);
+                    let permission_name = srv
+                        .source_tool_name(tool.name())
+                        .filter(|&name| name != local)
+                        .map(qualify);
+                    let named: Arc<dyn Tool> = Arc::new(
+                        NamedTool::new(canonical.clone(), tool.clone())
+                            .with_mcp_permission_name(permission_name),
+                    );
                     exports.push(
                         RuntimeSourceExport::tool(
                             format!("mcp/{}/{local}", res.local_id),

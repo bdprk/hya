@@ -71,6 +71,7 @@ pub struct ToolViewFlags {
 }
 pub struct NamedTool {
     name: String,
+    mcp_permission_name: Option<String>,
     inner: Arc<dyn Tool>,
 }
 #[derive(Clone)]
@@ -210,6 +211,10 @@ pub trait Tool: Send + Sync {
         WriteTracking::Untracked
     }
     fn name(&self) -> &str;
+    /// MCP permissions use the original identity even when the model sees an alias.
+    fn mcp_permission_name(&self) -> &str {
+        self.name()
+    }
     fn schema(&self) -> ToolSchema;
     fn result_policy(&self) -> ToolResultPolicy {
         ToolResultPolicy::Default
@@ -231,9 +236,11 @@ impl NamedTool {
     pub fn new(name: impl Into<String>, inner: Arc<dyn Tool>) -> Self {
         Self {
             name: name.into(),
+            mcp_permission_name: None,
             inner,
         }
     }
+    withers! { with_mcp_permission_name(name: Option<String>) => mcp_permission_name; }
 }
 impl Tool for NamedTool {
     fn write_tracking(&self, effects: &ToolCallEffects) -> WriteTracking {
@@ -241,6 +248,9 @@ impl Tool for NamedTool {
     }
     fn name(&self) -> &str {
         &self.name
+    }
+    fn mcp_permission_name(&self) -> &str {
+        self.mcp_permission_name.as_deref().unwrap_or(&self.name)
     }
     fn schema(&self) -> ToolSchema {
         let mut s = self.inner.schema();
@@ -343,7 +353,7 @@ impl ResolvedTool {
                     .map(|c| Invocation::command(name, c))
                     .ok_or_else(|| ToolError::Input("command must be a string".into()));
             }
-            ToolPermission::Mcp => return Ok(Invocation::mcp(name)),
+            ToolPermission::Mcp => return Ok(Invocation::mcp(self.tool.mcp_permission_name())),
         };
         let inv = Invocation::tool(name, fb);
         let (a, f, ctor): (Action, &str, fn(String) -> Resource) = match name {
