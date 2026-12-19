@@ -119,6 +119,50 @@ async fn each_round_rediscovers_and_only_absence_permits_legacy_routing() -> Res
     Ok(())
 }
 
+// A retired caller generation is refused at discovery before any route is
+// selected, so the hook path still judges the round.
+#[tokio::test]
+async fn unavailable_discovery_keeps_the_legacy_path() -> Result<(), CallError> {
+    let host = TestHost::new(BUNDLE_ID);
+    host.hook(EVALUATE_HOOK, json!({"met": true, "reason": "legacy"}));
+    let ctx = host.context();
+    let evaluator = PluginGoalEvaluator::new(&ctx, Some(SessionId::new()));
+    host.script(dir::DISCOVER, Err(STATUS_UNAVAILABLE.into()))?;
+    let verdict = evaluator
+        .evaluate("goal", "", &CancellationToken::new())
+        .await?;
+    assert_eq!(verdict.reason, "legacy");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unavailable_discovery_lets_the_run_use_the_hook() -> Result<(), CallError> {
+    let host = TestHost::new(BUNDLE_ID);
+    host.hook(EVALUATE_HOOK, json!({"met": true, "reason": "legacy"}));
+    let session = SessionId::new();
+    worker_round(&host, session, "evidence")?;
+    host.script(dir::DISCOVER, Err(STATUS_UNAVAILABLE.into()))?;
+    let request = GoalRunRequest {
+        session,
+        goal: "test".into(),
+        max_iterations: 1,
+        max_wall_clock_secs: 0,
+        agent: None,
+        model: None,
+        config: json!({}),
+    };
+    let ctx = host.context();
+    let driver = prepare_goal(&ctx, request, CancellationToken::new()).await?;
+    assert_eq!(
+        driver.await?,
+        DriverRunOutcome::Achieved {
+            iterations: 1,
+            reason: "legacy".into(),
+        }
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn discovery_and_invocation_errors_never_retry_via_hook_or_model() -> Result<(), CallError> {
     let host = TestHost::new(BUNDLE_ID);

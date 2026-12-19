@@ -3,7 +3,7 @@ use hya_bundle_goal_evaluation::{self as contract, binary};
 use hya_bundle_native_v3::error;
 use hya_bus::status::{
     STATUS_DATA_LOSS, STATUS_FAILED_PRECONDITION, STATUS_INTERNAL, STATUS_INVALID_ARGUMENT,
-    STATUS_NOT_FOUND, STATUS_RESOURCE_EXHAUSTED,
+    STATUS_NOT_FOUND, STATUS_RESOURCE_EXHAUSTED, STATUS_UNAVAILABLE,
 };
 use hya_bus::{CallContext, CallError, bus};
 
@@ -53,7 +53,8 @@ pub(crate) fn register_binary(router: &mut hya_bus::Router<crate::Goal>, handle:
     );
 }
 
-/// Only an ungranted interface or an empty discovery permits legacy routing.
+/// Only an ungranted interface, an empty discovery or a retired caller
+/// generation permits legacy routing.
 pub(super) async fn evaluate(
     runtime: &CallContext<'_>,
     input: &EvaluateHookInput<'_>,
@@ -65,8 +66,10 @@ pub(super) async fn evaluate(
         binary_spec(),
         spec(contract::REVISION, contract::SCHEMA_SHA256),
     ];
+    // The host refuses discovery with UNAVAILABLE for a retired caller
+    // generation. No route was selected yet, so the original path still applies.
     let found = match bus::discover(runtime, &accept, None).await {
-        Err(err) if err.code == STATUS_NOT_FOUND => return Ok(None),
+        Err(err) if matches!(err.code, STATUS_NOT_FOUND | STATUS_UNAVAILABLE) => return Ok(None),
         result => result?,
     };
     let target = found.selected().ok_or_else(|| {
