@@ -85,14 +85,16 @@ The benchmark branch builds a release-mode CLI and its local bundle catalog
 on Ubuntu 22.04 for x86_64 and ARM64. The read-only workflow uploads
 candidates to CI after extracting each archive and testing both installation
 profiles against a loopback provider. Publication is a separate step after
-the distribution changes in #633 land. Use a `benchmark-oneshot-*`
-prerelease with latest promotion disabled. Keep the official registry and
-the regular version tags unchanged.
+the distribution changes in #633 land. The candidate version is
+`0.67.3-rc.1`. Use that exact tag without a leading `v` to keep it outside
+the official release workflow. Publish as a prerelease with latest promotion
+disabled. The official registry and the regular version tags stay unchanged.
 
 Verify the archive against the SHA-256 pinned by the evaluation contract.
 Inside the extracted directory, `benchmark.json` identifies the source
-commit, target, host and Bun versions. The CLI reports its upstream version,
-so use the full commit to identify the experiment. Supply the matching Bun
+commit, target, candidate version and Bun version. The build sets the
+host version in a temporary source copy. Check that `bin/hya --version`
+reports the version pinned in the contract. Supply the matching Bun
 on PATH and use a fresh home per trial.
 
 ```sh

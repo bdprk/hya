@@ -16,9 +16,14 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def main(binary, dist, target, commit, output):
+def main(binary, dist, target, commit, output, candidate):
     if not re.fullmatch("[0-9a-f]{40}", commit):
         raise ValueError("expected a full source commit")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*", candidate):
+        raise ValueError("expected an RC version")
+    host = subprocess.check_output([binary.resolve(), "--version"], text=True).strip()
+    if host != f"hya {candidate}":
+        raise ValueError(f"host {host!r} does not match candidate {candidate}")
     registry = dist / "registry.json"
     catalog = json.loads(registry.read_bytes())
     profiles = catalog["profiles"]
@@ -49,10 +54,10 @@ def main(binary, dist, target, commit, output):
     if targets != {"any", target} or not re.fullmatch("[a-z0-9_-]+", target):
         raise ValueError(f"unexpected catalog targets {targets}")
     info = dict(channel="benchmark", commit=commit, target=target, profile="benchmark",
-                host=subprocess.check_output([binary.resolve(), "--version"], text=True).strip(),
+                version=candidate, host=host,
                 bun=subprocess.check_output(["bun", "--version"], text=True).strip())
     output.mkdir(parents=True, exist_ok=True)
-    archive = output / f"hya-benchmark-{commit[:12]}-{target}.tar.gz"
+    archive = output / f"hya-{candidate}-{target}.tar.gz"
     with tempfile.TemporaryDirectory() as tmp:
         files["benchmark.json"] = Path(tmp) / "benchmark.json"
         files["benchmark.json"].write_text(json.dumps(info, indent=2) + "\n")
@@ -69,5 +74,5 @@ def main(binary, dist, target, commit, output):
 
 
 if __name__ == "__main__":
-    host, source, triple, sha, dest = sys.argv[1:]
-    main(Path(host), Path(source), triple, sha, Path(dest))
+    host, source, triple, sha, dest, rc = sys.argv[1:]
+    main(Path(host), Path(source), triple, sha, Path(dest), rc)

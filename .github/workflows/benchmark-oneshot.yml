@@ -25,6 +25,7 @@ jobs:
     timeout-minutes: 90
     env:
       TARGET: ${{ matrix.target }}
+      CANDIDATE_VERSION: "0.67.3-rc.1"
       CARGO_PROFILE_DEV_DEBUG: "0"
       HYA_DISABLE_MODELS_FETCH: "1"
       HYA_DISABLE_LOCAL_DISCOVERY: "1"
@@ -48,9 +49,12 @@ jobs:
       - name: Build optimized host and catalog from the same revision
         run: |
           set -euo pipefail
+          python3 bundle/scripts/stage-rc.py "$RUNNER_TEMP/source" "$CANDIDATE_VERSION"
+          cd "$RUNNER_TEMP/source"
           export HYA_HOME="$RUNNER_TEMP/build-home"
           export CARGO_TARGET_DIR="$PWD/target"
           cargo build --locked --release -p hya-backend --bin hya
+          test "$(target/release/hya --version)" = "hya $CANDIDATE_VERSION"
           cargo build --locked -p xtask
           export HYA_BIN="$CARGO_TARGET_DIR/release/hya"
           xtask="$CARGO_TARGET_DIR/debug/xtask"
@@ -63,20 +67,21 @@ jobs:
           python3 scripts/test-process-bundles.py dist
           python3 scripts/catalog.py dist
           bun test extra/oneshot
-          python3 scripts/archive-benchmark.py "$HYA_BIN" dist "$TARGET" "$GITHUB_SHA" "$RUNNER_TEMP/artifacts"
+          python3 scripts/archive-benchmark.py "$HYA_BIN" dist "$TARGET" "$GITHUB_SHA" "$RUNNER_TEMP/artifacts" "$CANDIDATE_VERSION"
       - name: Verify the extracted candidate and exercise both profiles
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/artifacts"
           sha256sum -c ./*.sha256
           mkdir "$RUNNER_TEMP/check"
-          tar -xzf ./*.tar.gz -C "$RUNNER_TEMP/check"
+          tar -xzf "hya-$CANDIDATE_VERSION-$TARGET.tar.gz" -C "$RUNNER_TEMP/check"
           cd "$RUNNER_TEMP/check"
           sha256sum -c SHA256SUMS
+          test "$(bin/hya --version)" = "hya $CANDIDATE_VERSION"
           python3 "$GITHUB_WORKSPACE/bundle/scripts/test-oneshot.py" bin/hya dist/registry.json
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: benchmark-${{ matrix.target }}-${{ github.sha }}
+          name: hya-${{ env.CANDIDATE_VERSION }}-${{ matrix.target }}
           path: ${{ runner.temp }}/artifacts/
           compression-level: 0
           if-no-files-found: error
