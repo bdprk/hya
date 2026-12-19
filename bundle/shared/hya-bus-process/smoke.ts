@@ -9,6 +9,7 @@ const entries = [
   ["disk-inspector", "backend/main.ts"],
   ["jev-model-router", "router.ts"],
   ["model-fallback", "fallback.ts"],
+  ["oneshot", "oneshot.ts"],
   ["orchestrator", "runtime.ts", "workflow"],
   ["token-summary", "summary.ts"],
 ] as const;

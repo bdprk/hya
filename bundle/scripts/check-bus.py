@@ -90,7 +90,7 @@ def main(dist):
     require(actual == expected, dist, f"inventory differences {actual.items() ^ expected.items()}")
     counts = Counter(kind for kind, _, _ in expected.values())
     require(not any(dist.glob("hya--hashline-*.hyabundle")), dist, "retired Hashline archive")
-    require(counts == {"native": 18, "js": 6, "static": 7}, dist, f"unexpected coverage {counts}")
+    require(counts == {"native": 18, "js": 7, "static": 7}, dist, f"unexpected coverage {counts}")
     print(f"Verified {len(actual)} bundles {dict(counts)}")
 
 

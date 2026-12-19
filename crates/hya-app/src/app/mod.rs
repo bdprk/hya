@@ -33,6 +33,7 @@ pub mod files;
 mod governor;
 mod headless;
 mod headless_run;
+pub mod oneshot;
 mod host_controls;
 mod host_runtime;
 pub mod installed_source;

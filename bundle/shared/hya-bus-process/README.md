@@ -13,4 +13,4 @@ bun run --cwd bundle/builtin/provider-anthropic build
 bun bundle/shared/hya-bus-process/smoke.ts
 ```
 
-To test trusted local archives, unpack the six packages into separate folders named `provider-anthropic`, `disk-inspector`, `jev-model-router`, `model-fallback`, `orchestrator`, and `token-summary`. Pass the parent directory to `smoke.ts`. It starts each process, checks initialization, a notification and shutdown, then interleaves a token-summary reverse request with an incoming request using the same ID.
+To test trusted local archives, unpack the seven packages into separate folders named `provider-anthropic`, `disk-inspector`, `jev-model-router`, `model-fallback`, `oneshot`, `orchestrator`, and `token-summary`. Pass the parent directory to `smoke.ts`. It starts each process, checks initialization, a notification and shutdown, then interleaves a token-summary reverse request with an incoming request using the same ID.

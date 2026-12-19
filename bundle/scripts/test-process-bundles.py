@@ -15,8 +15,8 @@ def verify(dist: Path) -> None:
         raise SystemExit("Install 7-Zip to check the packaged JS processes")
     inventory = json.loads((dist / "inventory-any.json").read_bytes())
     processes = [row for row in inventory if row["runtime_kind"] == "js"]
-    if len(processes) != 6:
-        raise ValueError("Expected six process bundles")
+    if len(processes) != 7:
+        raise ValueError("Expected seven process bundles")
     with tempfile.TemporaryDirectory(prefix="hya-process-") as directory:
         for row in processes:
             name = row["id"].split("/")[1]

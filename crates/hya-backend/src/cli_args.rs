@@ -119,6 +119,7 @@ cli_structs! {
     ExecArgs [Args, Clone, Debug, PartialEq, Eq] {
         prompt: String, #[arg(long)] json: bool, #[arg(long, requires = "json")] include_subagents: bool,
         #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..))] time_budget: Option<u64>,
+        #[arg(long, requires = "time_budget", conflicts_with_all = ["session", "continue_session", "actions", "bare", "pure"], help = "Run a fresh offline benchmark with the installed oneshot bundle (requires --time-budget)")] oneshot: bool,
         #[arg(short = 'c', long = "continue", conflicts_with_all = ["session", "ephemeral"])] continue_session: bool,
         #[arg(short = 's', long, value_name = "SESSION_ID", conflicts_with = "ephemeral")] session: Option<String>,
         #[arg(long)] ephemeral: bool,
@@ -623,6 +624,33 @@ mod tests {
 
     fn p(cmd: &str) -> Cli {
         Cli::try_parse_from(cmd.split_whitespace()).unwrap_or_else(|e| panic!("{cmd}: {e}"))
+    }
+
+    #[test]
+    fn oneshot_only_accepts_fresh_budgeted_exec() {
+        for invalid in [
+            "hya --oneshot",
+            "hya exec x --oneshot",
+            "hya exec x --oneshot --time-budget 0",
+            "hya exec x --oneshot --time-budget 60 --continue",
+            "hya exec x --oneshot --time-budget 60 --session x",
+            "hya --bare exec x --oneshot --time-budget 60",
+            "hya --pure exec x --oneshot --time-budget 60",
+            "hya exec x --oneshot --time-budget 60 --ephemeral --actions",
+        ] {
+            assert!(
+                Cli::try_parse_from(invalid.split_whitespace()).is_err(),
+                "{invalid}"
+            );
+        }
+        let Some(Command::Exec(run)) = p("hya exec x --time-budget 60").command else {
+            panic!()
+        };
+        assert!(!run.oneshot);
+        let Some(Command::Exec(run)) = p("hya exec x --time-budget 60 --oneshot").command else {
+            panic!()
+        };
+        assert!(run.oneshot);
     }
 
     #[test]

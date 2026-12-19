@@ -108,7 +108,7 @@ def main():
         records.append(record)
     if any(dist.glob("hya--hashline-*.hyabundle")):
         raise ValueError("stale hya/hashline archive in release directory")
-    expected = 18 if native else 13
+    expected = 18 if native else 14
     if len(records) != expected:
         raise ValueError(f"expected {expected} {mode} bundles, got {len(records)}")
     (dist / f"inventory-{target}.json").write_text(json.dumps(records, indent=2) + "\n")

@@ -47,5 +47,29 @@
     "hya/core-skills",
     "hya/core-commands",
     "hya/basic-tui-components"
+  ],
+  "benchmark": [
+    "hya/coding-extras",
+    "hya/multi-agent",
+    "hya/network",
+    "hya/core-skills",
+    "hya/core-commands",
+    "hya/core-agents",
+    "hya/agent-channels",
+    "hya/goal",
+    "hya/loop",
+    "hya/workflow",
+    "hya/plan",
+    "hya/basic-tui-components",
+    "hya/compaction",
+    "hya/workspace-files",
+    "hya/session-title",
+    "hya/provider-anthropic",
+    "hya/provider-google",
+    "hya/provider-openai",
+    "hya/provider-grok",
+    "hya/direct-shell",
+    "hya/openai-oauth",
+    "hya-extra/oneshot"
   ]
 }

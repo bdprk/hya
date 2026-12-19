@@ -305,7 +305,9 @@ pub(crate) fn partition_catalog_selection<'a>(
 ) -> (Vec<&'a PreparedCatalog>, Vec<&'a PreparedCatalog>) {
     catalogs.into_iter().partition(|c| {
         let id = &c.bundle().identity().id;
-        selection.is_enabled(id) && overrides.allows_bundle(profile, c.bundle())
+        super::oneshot::selectable(id)
+            && selection.is_enabled(id)
+            && overrides.allows_bundle(profile, c.bundle())
     })
 }
 

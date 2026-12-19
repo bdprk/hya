@@ -1,0 +1,26 @@
+kind: Bundle
+schema_version: 2
+identity:
+  id: hya-extra/oneshot
+  version: "0.1.0"
+  publisher: hya-extra
+check:
+  command: [bun, test]
+  timeout_secs: 120
+runtime:
+  kind: js
+  mode: process
+  entry: oneshot.ts
+  command: [bun, run, '${BUNDLE_ROOT}/oneshot.ts']
+assets:
+  - { id: hya-bus-process, path: hya-bus.ts }
+  - { id: budget, path: budget.ts }
+  - { id: evidence, path: evidence.ts }
+  - { id: context, path: context.ts }
+  - { id: rules, path: rules.ts }
+  - { id: self-check, path: oneshot.test.ts }
+resources:
+  hooks:
+    - { id: chat.params, path: oneshot.ts }
+    - { id: tool.execute.before, path: oneshot.ts }
+    - { id: tool.execute.after, path: oneshot.ts }
