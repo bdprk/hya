@@ -1,0 +1,82 @@
+name: Benchmark candidates
+on:
+  push:
+    branches: [feat/benchmark-oneshot]
+
+# This experiment only produces CI artifacts. Neither the normal release
+# environment nor the official catalog is involved.
+permissions:
+  contents: read
+concurrency:
+  group: benchmark-candidates-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      TARGET: ${{ matrix.target }}
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      HYA_DISABLE_MODELS_FETCH: "1"
+      HYA_DISABLE_LOCAL_DISCOVERY: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/setup-bun
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Prepare packaging dependencies
+        run: |
+          python3 -m pip install PyYAML==6.0.3
+          if ! command -v 7z && ! command -v 7zz; then
+            sudo apt-get update
+            sudo apt-get install -y p7zip-full
+          fi
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "$TARGET"
+      - name: Build optimized host and catalog from the same revision
+        run: |
+          set -euo pipefail
+          export HYA_HOME="$RUNNER_TEMP/build-home"
+          export CARGO_TARGET_DIR="$PWD/target"
+          cargo build --locked --release -p hya-backend --bin hya
+          cargo build --locked -p xtask
+          export HYA_BIN="$CARGO_TARGET_DIR/release/hya"
+          xtask="$CARGO_TARGET_DIR/debug/xtask"
+          cd bundle
+          export CARGO_TARGET_DIR="$PWD/target"
+          bash scripts/setup-abi-sdk.sh --host .. --xtask "$xtask" --target "$TARGET" --out sdk
+          python3 scripts/package.py "$xtask" native dist .abi-sdk-v3/abi-manifest.json
+          python3 scripts/package.py "$xtask" portable dist
+          python3 scripts/check-bus.py dist
+          python3 scripts/test-process-bundles.py dist
+          python3 scripts/catalog.py dist
+          bun test extra/oneshot
+          python3 scripts/archive-benchmark.py "$HYA_BIN" dist "$TARGET" "$GITHUB_SHA" "$RUNNER_TEMP/artifacts"
+      - name: Verify the extracted candidate and exercise both profiles
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/artifacts"
+          sha256sum -c ./*.sha256
+          mkdir "$RUNNER_TEMP/check"
+          tar -xzf ./*.tar.gz -C "$RUNNER_TEMP/check"
+          cd "$RUNNER_TEMP/check"
+          sha256sum -c SHA256SUMS
+          python3 "$GITHUB_WORKSPACE/bundle/scripts/test-oneshot.py" bin/hya dist/registry.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: benchmark-${{ matrix.target }}-${{ github.sha }}
+          path: ${{ runner.temp }}/artifacts/
+          compression-level: 0
+          if-no-files-found: error

@@ -10,9 +10,9 @@ hya bundle install --registry "file://$PWD/bundle/dist/registry.json" --profile 
 hya exec --ephemeral --oneshot --time-budget 900 - < public-task.txt
 ```
 
-Use a trusted local snapshot built for the host platform, or omit
-`--registry` once the signed catalog includes this profile. Profile
-installation never enables a run. The opt-in applies to one new local
+Use the trusted local snapshot built for the host platform. The
+benchmark profile is distributed separately from the official registry.
+Profile installation never enables a run. The opt-in applies to one new local
 `exec` session. A positive budget is required. Resuming, routing via a
 daemon, `--bare`, `--pure` and `--actions` are incompatible. Selecting a
 model, setting a deadline or writing a flag in task text cannot opt in.
@@ -78,3 +78,26 @@ appends numeric `oneshot_timing` snapshots for model requests, tool results
 and shutdown. The last available snapshot can predate exit. The clock
 starts with the host run budget. External preparation, export and grading
 have separate clocks.
+
+## Linux benchmark candidates
+
+The benchmark branch builds a release-mode CLI and its local bundle catalog
+on Ubuntu 22.04 for x86_64 and ARM64. The read-only workflow uploads
+candidates to CI after extracting each archive and testing both installation
+profiles against a loopback provider. Publication is a separate step after
+the distribution changes in #633 land. Use a `benchmark-oneshot-*`
+prerelease with latest promotion disabled. Keep the official registry and
+the regular version tags unchanged.
+
+Verify the archive against the SHA-256 pinned by the evaluation contract.
+Inside the extracted directory, `benchmark.json` identifies the source
+commit, target, host and Bun versions. The CLI reports its upstream version,
+so use the full commit to identify the experiment. Supply the matching Bun
+on PATH and use a fresh home per trial.
+
+```sh
+sha256sum -c SHA256SUMS
+export HYA_HOME="$PWD/trial-home"
+export HYA_BIN="$PWD/bin/hya"
+"$HYA_BIN" bundle install --registry "file://$PWD/dist/registry.json" --profile benchmark -y
+```
