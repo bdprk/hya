@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use futures::StreamExt as _;
 use hya_api::v2 as pb;
 use hya_domain::domain::{ProjectId, Projection, SessionId};
+use hya_session::store::SessionInfo;
 use hya_session::store::application::with_interactive_reads;
 
 use super::{
@@ -23,7 +24,7 @@ use crate::{
 };
 mod index;
 use index::{CachedRootMeta, EffortPrefs, MetadataEpoch, SessionEntry};
-pub use index::{ScannedRow, SessionIndex, SessionParents};
+pub use index::{PlacedRow, ScannedRow, SessionIndex, SessionParents};
 
 /// Local activity and generation, optionally reconciled with another owner.
 pub struct SessionStatus {
@@ -151,14 +152,31 @@ impl<'a> SessionReader<'a> {
         self.with_live_fields(&proj, info).await
     }
 
-    /// Load session projections in the same order as the listing API.
-    pub async fn scan(&self, project: Option<ProjectId>) -> Result<Vec<ScannedRow>, ApiError> {
-        let mut rows = self.queries.list_sessions_in(project).await?;
+    /// Every listed session, least recently updated first, with its placement.
+    /// Folds no projection; a log without `session_created` has no placement.
+    pub async fn placed(&self) -> Result<Vec<PlacedRow>, ApiError> {
+        let mut rows = self.queries.list_sessions_in(None).await?;
+        // Placements include acknowledged writes, so read them after the list.
+        let mut placements = self.queries.session_placements().await?;
         rows.reverse();
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let p = placements.remove(&r.session);
+                (r, p)
+            })
+            .collect())
+    }
+
+    /// Load the projections of `rows` in order.
+    pub async fn load(
+        &self,
+        rows: impl IntoIterator<Item = SessionInfo>,
+    ) -> Result<Vec<ScannedRow>, ApiError> {
         let engine = self.engine;
-        futures::stream::iter(rows.into_iter().map(|r| {
-            let (eng, s) = (engine, r.session);
-            async move { Ok::<_, ApiError>((r, eng.read_projection_shared(s).await?)) }
+        futures::stream::iter(rows.into_iter().map(|r| async move {
+            let p = engine.read_projection_shared(r.session).await?;
+            Ok::<_, ApiError>((r, p))
         }))
         .buffered(12)
         .collect::<Vec<_>>()
@@ -191,61 +209,25 @@ impl<'a> SessionReader<'a> {
                 }
             });
             let off = usize::try_from(off).unwrap_or(usize::MAX);
-            let need = off.saturating_add(lim).saturating_add(1);
 
-            let mut store_rows = self.queries.list_sessions_in(proj).await?;
+            let mut matched = self.queries.list_sessions_in(proj).await?;
+            let placements = self.queries.session_placements().await?;
             if let Some(ids) = allowed {
-                store_rows.retain(|row| ids.contains(&row.session.to_string()));
+                matched.retain(|row| ids.contains(&row.session.to_string()));
             }
             // ListSessions paginates by creation time, even when a rename changes store order.
-            store_rows
+            matched
                 .sort_unstable_by_key(|row| std::cmp::Reverse((row.started_millis, row.session)));
-            if let Some(pf) = parent_filter {
-                store_rows.retain(|r| {
-                    match self.index.parents.fast_parent(self.queries, r.session) {
-                        Some(known) => known == Some(pf),
-                        None => true,
-                    }
-                });
-            }
-
-            let mut matched: Vec<ScannedRow> = Vec::with_capacity(need.min(store_rows.len()));
-            let mut cursor = 0usize;
-            let chunk_size = 16usize;
-            let engine = self.engine;
-            while cursor < store_rows.len() && matched.len() < need {
-                let end = (cursor + chunk_size).min(store_rows.len());
-                let batch: Vec<_> =
-                    futures::stream::iter(store_rows[cursor..end].iter().cloned().map(|r| {
-                        let (eng, s) = (engine, r.session);
-                        async move { Ok::<_, ApiError>((r, eng.read_projection_shared(s).await?)) }
-                    }))
-                    .buffered(chunk_size)
-                    .collect::<Vec<_>>()
-                    .await
-                    .into_iter()
-                    .collect::<Result<Vec<_>, _>>()?;
-                cursor = end;
-                for (r, p) in batch {
-                    if let Some(pf) = parent_filter
-                        && p.session.parent != Some(pf)
-                    {
-                        continue;
-                    }
-                    let arch = p.session.is_archived();
-                    let keep = if req.archived_only {
+            matched.retain(|r| {
+                let p = placements.get(&r.session);
+                let arch = p.is_some_and(|p| p.archived);
+                parent_filter.is_none_or(|pf| p.and_then(|p| p.parent) == Some(pf))
+                    && if req.archived_only {
                         arch
                     } else {
                         req.include_archived || !arch
-                    };
-                    if keep {
-                        matched.push((r, p));
-                        if matched.len() >= need {
-                            break;
-                        }
                     }
-                }
-            }
+            });
 
             let total = matched.len();
             let start = off.min(total);
@@ -260,8 +242,9 @@ impl<'a> SessionReader<'a> {
                 next_cursor,
                 has_more,
             };
+            let rows = self.load(matched.drain(start..page_end)).await?;
             let mut ctx = self.batch().await?;
-            let refs: Vec<_> = matched[start..page_end].iter().collect();
+            let refs: Vec<_> = rows.iter().collect();
             Ok(pb::ListSessionsResponse {
                 sessions: ctx.render(&refs).await?,
                 page: Some(page),

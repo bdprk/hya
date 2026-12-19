@@ -1670,7 +1670,7 @@ dependencies = [
 
 [[package]]
 name = "hya-backend"
-version = "0.67.1"
+version = "0.67.2"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -1839,7 +1839,7 @@ dependencies = [
 
 [[package]]
 name = "hya-bundle-sdk"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "hya-native-v3-wire",
  "serde_json",
@@ -1870,7 +1870,7 @@ dependencies = [
 
 [[package]]
 name = "hya-bus"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "hya-bundle-sdk",
 ]

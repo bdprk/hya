@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 use crate::relay_net::{
-    client::register_host,
+    client::{ClientConfig as RelayConfig, register_host},
     keys::{Psk, StaticKeypair},
     link::{RelayAddress, RoomId, Transport},
     proto::proxy_to_host::Frame,
@@ -23,6 +23,13 @@ async fn exercise(addr: RelayAddress, transport: Transport, registration: Option
         *noise.public(),
         &Psk::generate().unwrap(),
     );
+    // One client for both attempts, as a paired bridge shares it across streams.
+    let peer = if registration.is_some() {
+        RelayClient::cloudflare(addr.clone(), room.clone(), None)
+    } else {
+        RelayClient::from_link(&link, RelayConfig::default())
+    }
+    .unwrap();
     let host = if registration.is_some() {
         RelayClient::cloudflare(addr, room.clone(), registration)
     } else {
@@ -46,7 +53,7 @@ async fn exercise(addr: RelayAddress, transport: Transport, registration: Option
     .unwrap();
     for correct in [false, true] {
         let pin = if correct { id.pin() } else { [0; 32] };
-        let (client, server) = tokio::join!(connect(&link, &pin, registration.is_some()), async {
+        let (client, server) = tokio::join!(connect(&peer, &link, &pin), async {
             let Some(Frame::Incoming(msg)) = ctrl.next().await.unwrap().unwrap().frame else {
                 panic!("expected incoming")
             };

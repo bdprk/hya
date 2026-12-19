@@ -295,7 +295,6 @@ pub async fn user_bash(
             session,
             hya_native_v3_wire::domain::MessageId::new(),
             agent,
-            None,
             hya_backend::engine::ClaimedUserTool {
                 tool: ToolName::new("bash"),
                 input: json!({ "command": command }),

@@ -62,10 +62,11 @@ pub(in crate::server::v2) async fn frames(
         (convert::StreamScope::Global { interactions_only }, None)
     };
     let cancel = p.cancellation().cancelled_owned();
+    let scope = std::sync::Arc::new(scope);
     Ok(convert::frame_stream(st.clone(), route, since, watch)
         .take_until(cancel)
         .filter_map(move |(mut frame, deleted_project)| {
-            let (st, p, session) = (st.clone(), p.clone(), session.clone());
+            let (st, p, session, scope) = (st.clone(), p.clone(), session.clone(), scope.clone());
             async move {
                 if !p.valid() {
                     return None;
@@ -79,14 +80,21 @@ pub(in crate::server::v2) async fn frames(
                         {
                             return None;
                         }
-                        let scope = Scope::load(&st, &p).await.ok()?;
+                        // A grant change or revocation cancels `p`, and a
+                        // session grant only gains forks: reload only on a miss.
+                        let scope = match &*scope {
+                            Scope::Sessions(ids) if !ids.contains(&event.session) => {
+                                std::sync::Arc::new(Scope::load(&st, &p).await.ok()?)
+                            }
+                            _ => scope,
+                        };
                         if matches!(event.payload, Some(P::SessionDeleted(_))) {
                             // The projection is gone. Use the placement captured
                             // at deletion, or the grant's explicit session set.
-                            let allowed = match scope {
+                            let allowed = match &*scope {
                                 Scope::Sessions(ids) => ids.contains(&event.session),
                                 Scope::Project(project) => {
-                                    deleted_project? == super::v2::parse_project(&project).ok()?
+                                    deleted_project? == super::v2::parse_project(project).ok()?
                                 }
                             };
                             if !allowed {

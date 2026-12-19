@@ -76,6 +76,8 @@ test("toolDecisionFromClaudeStdout and firstJsonObject translate block, deny, ap
   expect(toolDecisionFromClaudeStdout("{}")).toBeUndefined()
   expect(firstJsonObject('noise {"decision":"block"} tail')).toEqual({ decision: "block" })
   expect(firstJsonObject("no json here")).toBeUndefined()
+  expect(firstJsonObject('log {"reason":"a } \\" {","n":{"x":1}} {"other":2}')).toEqual({ reason: 'a } " {', n: { x: 1 } })
+  expect(firstJsonObject(`{${"}".repeat(200_000)}`)).toEqual({})
 })
 
 test("runClaudeHookCommand surfaces exit diagnostics and drains chatty stderr alongside stdout", async () => {

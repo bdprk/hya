@@ -89,7 +89,6 @@ pub(in crate::engine::engine) struct UserCall {
     pub(in crate::engine::engine) call: ToolCallId,
     pub(in crate::engine::engine) name: ToolName,
     pub(in crate::engine::engine) input: serde_json::Value,
-    pub(in crate::engine::engine) agent_override: Option<AgentName>,
     pub(in crate::engine::engine) error: Arc<Mutex<Option<String>>>,
 }
 
@@ -769,7 +768,6 @@ impl SessionEngine {
             proj = self.store.read_projection_core(session).await?;
         }
         let (cat_gen, is_uc) = (self.catalog_input_generation(), user_call.is_some());
-        let user_ov = user_call.as_ref().and_then(|c| c.agent_override.clone());
         let (binding, resolved, root_sc_tools, mut sc_handle, overlays) = match activation {
             TurnActivation::Root => {
                 let b = tokio::select! {
@@ -777,18 +775,13 @@ impl SessionEngine {
                     () = cancel.cancelled() => return Ok(FinishReason::Cancelled),
                     b = self.prepare_turn_runtime(lease) => b?,
                 };
-                if user_ov.is_none()
-                    && self
-                        .fall_back_from_missing_agent(session, proj.session.agent.as_ref(), &b)
-                        .await?
+                if self
+                    .fall_back_from_missing_agent(session, proj.session.agent.as_ref(), &b)
+                    .await?
                 {
                     proj = self.store.read_projection_core(session).await?;
                 }
-                let sid = user_ov
-                    .as_ref()
-                    .or(proj.session.agent.as_ref())
-                    .unwrap_or(&agent.name)
-                    .as_str();
+                let sid = proj.session.agent.as_ref().unwrap_or(&agent.name).as_str();
                 let h = if is_uc || self.visitor.is_some() {
                     None
                 } else {
@@ -832,8 +825,10 @@ impl SessionEngine {
             .as_ref()
             .and_then(|h| h.hook_dispatcher())
             .map(restricted_sidecar_hooks);
-        let bound_agent = user_ov
-            .or_else(|| proj.session.agent.clone())
+        let bound_agent = proj
+            .session
+            .agent
+            .clone()
             .unwrap_or_else(|| agent.name.clone());
         let mut bound_hooks = if self.visitor.is_some() {
             Vec::new()

@@ -1797,48 +1797,35 @@ impl TurnToolGate<'_> {
                     && o.get("output")
                         .and_then(Value::as_str)
                         .is_some_and(|s| crate::tool::preview::Preview::eligible(s.len() as u64));
-                let may_spill = mcp
-                    || o.get("output")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| s.len() > 16 * 1024)
-                    || o.as_str().is_some_and(|s| s.len() > 16 * 1024);
                 let store = ctx.engine.artifacts.store(ctx.wd());
-                if may_spill {
-                    let policy = r.policy;
-                    let name = r.call.name.clone();
-                    let preview = ctx
-                        .preview
-                        .filter(|_| mcp)
-                        .map(|model| model.preview.clone());
-                    let capped = tokio::task::spawn_blocking(move || {
-                        if let Some(mut preview) = preview {
-                            preview.tokens = preview.tokens.min(1500);
-                            if let Some(result) = crate::core_kernel::output_cap::mcp_preview(
-                                &o,
-                                &store,
-                                name.as_str(),
-                                &preview,
-                            ) {
-                                return result;
-                            }
+                // Capping may spill to disk, so keep it off the async workers.
+                let policy = r.policy;
+                let name = r.call.name.clone();
+                let preview = ctx
+                    .preview
+                    .filter(|_| mcp)
+                    .map(|model| model.preview.clone());
+                let capped = tokio::task::spawn_blocking(move || {
+                    if let Some(mut preview) = preview {
+                        preview.tokens = preview.tokens.min(1500);
+                        if let Some(result) = crate::core_kernel::output_cap::mcp_preview(
+                            &o,
+                            &store,
+                            name.as_str(),
+                            &preview,
+                        ) {
+                            return result;
                         }
-                        cap_tool_output_spilling(o, policy, &store, name.as_str())
-                    })
-                    .await
-                    .map_err(|e| {
-                        CoreError::Tool(Arc::new(ToolError::Other(format!(
-                            "tool output spill task failed: {e}"
-                        ))))
-                    })?;
-                    Ok(capped)
-                } else {
-                    Ok(cap_tool_output_spilling(
-                        o,
-                        r.policy,
-                        &store,
-                        r.call.name.as_str(),
-                    ))
-                }
+                    }
+                    cap_tool_output_spilling(o, policy, &store, name.as_str())
+                })
+                .await
+                .map_err(|e| {
+                    CoreError::Tool(Arc::new(ToolError::Other(format!(
+                        "tool output spill task failed: {e}"
+                    ))))
+                })?;
+                Ok(capped)
             }
             Err(e) => Err(e),
         };

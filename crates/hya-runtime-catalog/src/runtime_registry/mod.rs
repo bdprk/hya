@@ -2520,6 +2520,8 @@ impl TurnBinding {
                 (&fresh.0, &fresh.1)
             }
         };
+        // 1. The agent's own view, as if nothing were inherited: every error
+        // of its own manifest surfaces here, whoever spawned it.
         let mut valias: [SMap; 3] = Default::default();
         for (alias, target) in &policy.resource_view.aliases {
             let (k, canon) = resolve_ref(policy, target, by_kind)?;
@@ -2528,42 +2530,13 @@ impl TurnBinding {
             }
             valias[k].insert(alias.clone(), canon);
         }
-        let (pm0, mut mtools) = assign_kind(bid, ns, 0, by_kind, &ids[0], &valias[0], Some(2))?;
-        let (mut pm1, _) = assign_kind(bid, ns, 1, by_kind, &ids[1], &valias[1], None)?;
-        let (pm2, mut mmcps) = assign_kind(bid, ns, 2, by_kind, &ids[2], &valias[2], Some(0))?;
+        let (mut pm0, mut mtools) = assign_kind(bid, ns, 0, by_kind, &ids[0], &valias[0], Some(2))?;
+        let (pm1, _) = assign_kind(bid, ns, 1, by_kind, &ids[1], &valias[1], None)?;
+        let (mut pm2, mut mmcps) = assign_kind(bid, ns, 2, by_kind, &ids[2], &valias[2], Some(0))?;
         if let Some(dup) = pm0.keys().find(|n| pm2.contains_key(*n)) {
             return Err(coll(bid, dup.clone()));
         }
-        // The tools and the public names of MCP servers withheld from above;
-        // removed once the agent's own names are known to be valid.
-        let (mut tools0, mut withheld_mcps) = (BTreeSet::new(), BTreeSet::new());
         let mut skill_facade = ids[0].contains("harness:tool/skill");
-        if let Some(denied) = policy.inherited_denials.as_deref() {
-            // Match each tool by every key a spawner may have refused it
-            // under, and by every name it answers to here.
-            tools0 = pm0
-                .iter()
-                .filter(|(name, id)| {
-                    let c = &by_kind[0][id.as_str()];
-                    !c.view().undeniable
-                        && (denied.contains(*name)
-                            || self
-                                .refusal_keys(id, c, true)
-                                .iter()
-                                .any(|k| denied.contains(k)))
-                })
-                .map(|(_, id)| id.clone())
-                .collect();
-            withheld_mcps = pm2
-                .iter()
-                .filter(|(_, id)| denied.contains(*id))
-                .map(|(name, _)| name.clone())
-                .collect();
-            if skill_facade && tools0.contains("harness:tool/skill") {
-                skill_facade = false;
-                pm1.retain(|_, id| by_kind[1].get(id).is_some_and(|c| c.local));
-            }
-        }
         if !skill_facade
             && pm1
                 .values()
@@ -2644,6 +2617,19 @@ impl TurnBinding {
                 }
             }
         }
+        for (srv, exp) in &mcp_exp {
+            if mmcps.remove(srv) {
+                for n in exp {
+                    if !is_model_name(n) {
+                        return Err(invalid(
+                            bid,
+                            format!("expanded MCP tool `{n}` needs a shorter alias"),
+                        ));
+                    }
+                    mmcps.insert(n.clone());
+                }
+            }
+        }
         let mut skills = Vec::new();
         for (pname, cid) in &pm1 {
             let Some(Cand {
@@ -2657,39 +2643,80 @@ impl TurnBinding {
             e.name = pname.clone();
             skills.push(e);
         }
-        // Every name now has one owner. Remove every public spelling of a
-        // withheld tool, including explicit aliases, and a withheld MCP
-        // server with the tools it expands to. Keep the original advertise
-        // filter (empty means advertise all).
-        let mut withheld_names = BTreeSet::new();
-        for (name, id) in &pm0 {
-            if tools0.contains(id) {
-                tools.remove(name);
-                mtools.remove(name);
-                withheld_names.insert(name.clone());
+        // A view without file read gets a `read` that serves only the
+        // registered URI schemes.
+        let uri_read = |pm0: &SMap, tools: &BTreeMap<String, ResolvedTool>| match by_kind[0]
+            .get("harness:tool/read")
+        {
+            Some(Cand {
+                kind: CandKind::Tool(res, _),
+                ..
+            }) if !self.snapshot.uri_schemes.is_empty()
+                && !pm0.values().any(|id| id == "harness:tool/read")
+                && !tools.contains_key("read") =>
+            {
+                Some(res)
             }
+            _ => None,
+        };
+        let own_uri_read = uri_read(&pm0, &tools).is_some();
+        if let Some(n) = policy
+            .advertise
+            .iter()
+            .find(|n| !tools.contains_key(*n) && !(own_uri_read && *n == "read"))
+        {
+            return Err(invalid(
+                bid,
+                format!(
+                    "agent `{}` advertise: tool `{n}` not in view",
+                    policy.agent_id
+                ),
+            ));
         }
-        for srv in withheld_mcps {
-            mmcps.remove(&srv);
-            let exp = mcp_exp.remove(&srv).unwrap_or_default();
-            for n in exp.into_iter().chain([srv]) {
-                tools.remove(&n);
-                withheld_names.insert(n);
-            }
-        }
-        for (srv, exp) in mcp_exp {
-            if mmcps.remove(&srv) {
-                for n in exp {
-                    if !is_model_name(&n) {
-                        return Err(invalid(
-                            bid,
-                            format!("expanded MCP tool `{n}` needs a shorter alias"),
-                        ));
-                    }
-                    mmcps.insert(n);
+        // 2. Take away what the sessions above refused, which cannot fail: a
+        // tool matched by every key a spawner may have refused it under and
+        // every name it answers to here, with all its public spellings; an
+        // MCP server by its id, with the tools it expands to. The advertise
+        // list stays: a name not in the view filters nothing.
+        if let Some(denied) = policy.inherited_denials.as_deref() {
+            let refused: BTreeSet<String> = pm0
+                .iter()
+                .filter(|(name, id)| {
+                    let c = &by_kind[0][id.as_str()];
+                    !c.view().undeniable
+                        && (denied.contains(*name)
+                            || self
+                                .refusal_keys(id, c, true)
+                                .iter()
+                                .any(|k| denied.contains(k)))
+                })
+                .map(|(_, id)| id.clone())
+                .collect();
+            pm0.retain(|name, id| {
+                let keep = !refused.contains(id);
+                if !keep {
+                    tools.remove(name);
+                    mtools.remove(name);
                 }
+                keep
+            });
+            pm2.retain(|name, id| {
+                let keep = !denied.contains(id);
+                if !keep {
+                    let exp = mcp_exp.remove(name).unwrap_or_default();
+                    for n in exp.iter().chain([name]) {
+                        tools.remove(n);
+                        mmcps.remove(n);
+                    }
+                }
+                keep
+            });
+            if refused.contains("harness:tool/skill") {
+                skill_facade = false;
+                skills.retain(|e| by_kind[1][&pm1[&e.name]].local);
             }
         }
+        // 3. What depends on the whole view follows from what is left.
         let mut schemas = Vec::new();
         for n in mtools.iter().chain(&mmcps) {
             let mut s = tools
@@ -2701,14 +2728,7 @@ impl TurnBinding {
             schemas.push(s);
         }
         let mut tools = self.with_scheme_dispatch(tools);
-        if !self.snapshot.uri_schemes.is_empty()
-            && !ids[0].contains("harness:tool/read")
-            && !tools.contains_key("read")
-            && let Some(Cand {
-                kind: CandKind::Tool(res, _),
-                ..
-            }) = by_kind[0].get("harness:tool/read")
-        {
+        if let Some(res) = uri_read(&pm0, &tools) {
             let ur: Arc<dyn Tool> = Arc::new(UriReadTool(
                 Arc::clone(&res.tool),
                 Arc::clone(&self.snapshot.uri_schemes),
@@ -2717,19 +2737,6 @@ impl TurnBinding {
             let mut r = res.clone();
             r.tool = ur;
             tools.insert("read".into(), r);
-        }
-        if let Some(n) = policy
-            .advertise
-            .iter()
-            .find(|n| !tools.contains_key(*n) && !withheld_names.contains(*n))
-        {
-            return Err(invalid(
-                bid,
-                format!(
-                    "agent `{}` advertise: tool `{n}` not in view",
-                    policy.agent_id
-                ),
-            ));
         }
         Ok(Arc::new(CompiledResourceView {
             tools,

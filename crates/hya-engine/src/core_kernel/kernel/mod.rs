@@ -297,16 +297,20 @@ pub async fn drive(
         if cancel.is_cancelled() {
             return Ok(FR::Cancelled);
         }
+        // Release each stale view before appending or rereading, so the store
+        // folds the new events in place instead of copying a shared projection.
         let mut proj = store.read_projection_shared(session).await?;
         if harness.before_round(&proj).await? {
             if cancel.is_cancelled() {
                 return Ok(FR::Cancelled);
             }
+            drop(proj);
             proj = store.read_projection_shared(session).await?;
         }
         if let Some(cut) = pending_cut.take() {
             let tool = harness.deadline_delivery_tool()?;
             let stage = crate::tool::deadline::current().map(|d| d.notice(cut.stage, tool));
+            drop(proj);
             emit_sys(emit, session, deadline_cut_notice(&cut, stage)).await?;
             proj = store.read_projection_shared(session).await?;
         } else if prev.is_some()
@@ -315,6 +319,7 @@ pub async fn drive(
         {
             // The previous execution and its end_step checkpoint have finished.
             // StepFinished alone can precede all of the tool results.
+            drop(proj);
             emit_sys(emit, session, text).await?;
             proj = store.read_projection_shared(session).await?;
         }
@@ -324,6 +329,7 @@ pub async fn drive(
             .await;
         let files = std::mem::take(&mut batch.files);
         if let Some(ev) = file_stamp::observation(session, true, files) {
+            drop(proj);
             emit.emit(session, vec![ev]).await?;
             proj = store.read_projection_shared(session).await?;
         }

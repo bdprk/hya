@@ -170,6 +170,8 @@ impl PtyState {
         stdin.lock().await.write_all(data.as_bytes()).await.is_ok()
     }
 }
+/// Output a reattaching client can replay: at least this much, at most twice it.
+const REPLAY_WINDOW: usize = 2 * 1024 * 1024;
 fn spawn_pty_reader<R: AsyncRead + Unpin + Send + 'static>(
     rt: Weak<RwLock<PtyRuntime>>,
     id: String,
@@ -188,8 +190,10 @@ fn spawn_pty_reader<R: AsyncRead + Unpin + Send + 'static>(
             if let Some(s) = st.sessions.get_mut(&id) {
                 s.cursor = s.cursor.saturating_add(chunk.len() as u64);
                 s.buf.push_str(&chunk);
-                if s.buf.len() > 2 * 1024 * 1024 {
-                    let ex = s.buf.ceil_char_boundary(s.buf.len() - 2 * 1024 * 1024);
+                // Trim in 2 MiB steps, so the memmove is amortized over the
+                // output instead of copying the window for every chunk.
+                if s.buf.len() > 2 * REPLAY_WINDOW {
+                    let ex = s.buf.ceil_char_boundary(s.buf.len() - REPLAY_WINDOW);
                     s.buf.drain(..ex);
                     s.buf_cursor = s.buf_cursor.saturating_add(ex as u64);
                 }

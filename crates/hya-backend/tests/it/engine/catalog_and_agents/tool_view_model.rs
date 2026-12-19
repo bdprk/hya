@@ -35,13 +35,29 @@ const COMBINED: &str = "
     full-x3 full alias=jsfetch:harness:mcp/web__lookup advertise=jsfetch
     full-x4 full alias=myedit:harness:tool/edit advertise=myedit
     kit-x1 kit allow=read alias=jsfetch:read advertise=jsfetch
-    kit-x2 kit allow=read alias=web__lookup:read";
+    kit-x2 kit allow=read alias=web__lookup:read
+    kit-x3 kit allow=read,srv alias=srv__lookup:read
+    kit-x4 kit allow=srv alias=a_server_name_so_long_that_its_expanded_tool_names_overflow:srv
+    full-x5 full allow=srv alias=a_server_name_so_long_that_its_expanded_tool_names_overflow:srv
+    kit-x5 kit allow=read alias=ed:edit
+    full-x6 full allow=read alias=ed:harness:tool/nope
+    kit-x6 kit allow=read advertise=edit
+    kit-x7 kit allow=edit advertise=read
+    full-x7 full allow=read alias=my.read:read
+    kit-x8 kit allow=read alias=todo:read
+    full-x8 full alias=peek:harness:mcp/web__lookup";
 
 /// Agents of both planes: one that refers to nothing and one per reference
 /// in `allow` and in `deny`; the combined ones, among them children that
-/// advertise what they select (`kit-h`, `kit-b`, `full-c`), one name with
-/// two sources (`full-x1`, `full-x2`: an MCP expansion and a view alias of
-/// another server or a tool), and names a spawner may refuse; the builtin
+/// advertise what they select (`kit-h`, `kit-b`, `full-c`), names a spawner
+/// may refuse, and one view per check of the compile that fails on its own:
+/// one name with two sources (`full-x1`, `full-x2`, `kit-x3`: an MCP
+/// expansion and a view alias of another server or a tool; `full-x8`: a
+/// tool's alias given to an MCP tool), an MCP expansion name too long
+/// (`kit-x4`, `full-x5`), a view alias of something not selected or
+/// unknown (`kit-x5`, `full-x6`), an advertised name not in the view
+/// (`kit-x6`; `kit-x7` has `read` only from a URI scheme), a name no
+/// provider accepts or the kernel keeps (`full-x7`, `kit-x8`); the builtin
 /// agent.
 fn agents() -> Vec<(String, Agent)> {
     let mut out = Vec::new();
@@ -86,11 +102,48 @@ fn agents() -> Vec<(String, Agent)> {
     out
 }
 
+/// Serves the scheme `doc://`, which gives a view without file read a
+/// `read` for URIs only.
+struct DocUris;
+
+impl hya_backend::tool::handle::DynamicUriHandler for DocUris {
+    fn scheme(&self) -> &str {
+        "doc"
+    }
+    fn read<'a>(
+        &'a self,
+        _: hya_backend::tool::handle::DynamicUriCtx<'a>,
+        uri: &'a str,
+    ) -> BoxFuture<
+        'a,
+        Result<
+            hya_backend::tool::handle::DynamicUriContent,
+            hya_backend::tool::handle::HandleError,
+        >,
+    > {
+        Box::pin(async move { Err(hya_backend::tool::handle::HandleError::NotFound(uri.into())) })
+    }
+}
+
 /// What a session is offered follows the model: on its own, as a child of
 /// every spawner that names it in `can_spawn` or does not, and as a
-/// grandchild. A spawner refuses a child what it runs, not the id either
-/// names it by, and a refusal never makes a child's compile fail.
+/// grandchild, without and with a registered URI scheme. A spawner refuses
+/// a child what it runs, not the id either names it by, and a refusal never
+/// makes a child's compile fail or hides why its own view does not compile.
 pub(super) fn inherited_refusals_follow_the_executable() {
+    let (mut rows, mut bad) = (0, Vec::new());
+    for uri in [false, true] {
+        product(uri, &mut rows, &mut bad);
+    }
+    assert!(
+        bad.is_empty(),
+        "{} of {rows} rows differ from the model, first:\n{}",
+        bad.len(),
+        bad[..bad.len().min(40)].join("\n")
+    );
+}
+
+fn product(uri: bool, rows: &mut usize, bad: &mut Vec<String>) {
     let dir = TestDir::new("tool-view-model");
     dir.write_skill("proj");
     let agents = agents();
@@ -99,7 +152,7 @@ pub(super) fn inherited_refusals_follow_the_executable() {
     // ["*"]` and once, as `<id>-n`, naming every child.
     let spawners: Vec<&(String, Agent)> = agents
         .iter()
-        .filter(|(_, a)| a.bundle != "bare" && model::own(a).is_ok())
+        .filter(|(_, a)| a.bundle != "bare" && model::own(a, uri).is_ok())
         .collect();
     let prepared = |id: &str, a: &Agent, spawns: &[String]| {
         let mut p = prep_agent(id);
@@ -180,40 +233,43 @@ pub(super) fn inherited_refusals_follow_the_executable() {
         RuntimeSource::new(id, [7; 32], owner, exports)
     };
     let mcp = ToolPermission::Mcp;
-    runtime
-        .refresh(|c| {
-            c.upsert_sources(vec![
-                source(
-                    RuntimeSourceId::bundle("acme/kit"),
-                    Arc::new(Native(native.snapshot())),
-                    vec![export("mcp/srv/lookup", "kit__mcp__srv__lookup", &[], mcp)],
-                ),
-                source(
-                    RuntimeSourceId::bundle("acme/full"),
-                    Arc::new(()),
-                    vec![export("mcp/srv/lookup", "full__mcp__srv__lookup", &[], mcp)],
-                ),
-                source(
-                    RuntimeSourceId::plugin("alpha"),
-                    Arc::new(()),
-                    vec![
-                        export("edit", "alpha__edit", &["edit"], ToolPermission::Tool),
-                        export("peek", "alpha__peek", &["peek"], ToolPermission::Tool),
-                    ],
-                ),
-                source(
-                    RuntimeSourceId::plugin("net"),
-                    Arc::new(()),
-                    vec![export("jsfetch", "net__jsfetch", &[], ToolPermission::Tool)],
-                ),
-                source(
-                    RuntimeSourceId::plugin("web"),
-                    Arc::new(()),
-                    vec![export("lookup", "web__lookup", &[], mcp)],
-                ),
-            ])
-        })
-        .unwrap();
+    let mut sources = vec![
+        source(
+            RuntimeSourceId::bundle("acme/kit"),
+            Arc::new(Native(native.snapshot())),
+            vec![export("mcp/srv/lookup", "kit__mcp__srv__lookup", &[], mcp)],
+        ),
+        source(
+            RuntimeSourceId::bundle("acme/full"),
+            Arc::new(()),
+            vec![export("mcp/srv/lookup", "full__mcp__srv__lookup", &[], mcp)],
+        ),
+        source(
+            RuntimeSourceId::plugin("alpha"),
+            Arc::new(()),
+            vec![
+                export("edit", "alpha__edit", &["edit"], ToolPermission::Tool),
+                export("peek", "alpha__peek", &["peek"], ToolPermission::Tool),
+            ],
+        ),
+        source(
+            RuntimeSourceId::plugin("net"),
+            Arc::new(()),
+            vec![export("jsfetch", "net__jsfetch", &[], ToolPermission::Tool)],
+        ),
+        source(
+            RuntimeSourceId::plugin("web"),
+            Arc::new(()),
+            vec![export("lookup", "web__lookup", &[], mcp)],
+        ),
+    ];
+    if uri {
+        let docs = source(RuntimeSourceId::plugin("docs"), Arc::new(()), vec![]);
+        let handler: Arc<dyn hya_backend::tool::handle::DynamicUriHandler> = Arc::new(DocUris);
+        let handlers = vec![("doc resources".into(), handler)];
+        sources.push(docs.with_native_integrations(vec![], vec![], vec![], handlers));
+    }
+    runtime.refresh(|c| c.upsert_sources(sources)).unwrap();
     runtime.set_known_bundle_tools(BTreeSet::from(["jsfetch".into()]));
     let binding = runtime.bind_turn(dir.path()).unwrap();
 
@@ -229,8 +285,11 @@ pub(super) fn inherited_refusals_follow_the_executable() {
             .tool_schemas()
             .into_iter()
             .map(|s| {
-                let runs = s.description.trim_end_matches(" tool").to_owned();
-                (s.name.as_str().to_owned(), runs)
+                let runs = match s.description.strip_prefix("Read a URI resource") {
+                    Some(_) => "uri-read",
+                    None => s.description.trim_end_matches(" tool"),
+                };
+                (s.name.as_str().to_owned(), runs.to_owned())
             })
             .collect();
         let skills = view
@@ -256,23 +315,27 @@ pub(super) fn inherited_refusals_follow_the_executable() {
             id.to_owned()
         }
     };
-    let (mut rows, mut bad) = (0, Vec::new());
     let mut check =
         |row: String, want: Result<model::Offer, ()>, got: Result<model::Offer, String>| {
-            rows += 1;
+            *rows += 1;
             if got.clone().map_err(|_| ()) != want {
+                let row = if uri { format!("uri {row}") } else { row };
                 bad.push(format!("{row}\n  model: {want:?}\n  code:  {got:?}"));
             }
         };
     for (id, a) in &agents {
-        check(id.clone(), model::own(a), compile(id, BTreeSet::new()));
+        check(id.clone(), model::own(a, uri), compile(id, BTreeSet::new()));
     }
     for (s, sa) in &spawners {
         for named in [false, true] {
             let (sid, refused) = (twin(s, named), model::passes(sa, named));
             for (c, ca) in &agents {
                 let got = withheld(&sid, c).and_then(|d| compile(c, d));
-                check(format!("{sid} -> {c}"), model::child(ca, &refused), got);
+                check(
+                    format!("{sid} -> {c}"),
+                    model::child(ca, &refused, uri),
+                    got,
+                );
             }
         }
     }
@@ -280,7 +343,8 @@ pub(super) fn inherited_refusals_follow_the_executable() {
     // engine collects them for a grandchild.
     let parents = ["kit-h", "kit-b", "full-c", "full-open"];
     let grandchildren = [
-        "kit-h", "kit-b", "full-c", "full-x3", "full-x4", "kit-x1", "kit-x2",
+        "kit-h", "kit-b", "full-c", "full-x3", "full-x4", "kit-x1", "kit-x2", "kit-x4", "full-x5",
+        "kit-x7",
     ];
     let find = |id: &str| &agents.iter().find(|(a, _)| a == id).unwrap().1;
     for (g, ga) in &spawners {
@@ -295,17 +359,11 @@ pub(super) fn inherited_refusals_follow_the_executable() {
                     });
                     check(
                         format!("{gid} -> {pid} -> {c}"),
-                        model::child(find(c), &refused),
+                        model::child(find(c), &refused, uri),
                         got,
                     );
                 }
             }
         }
     }
-    assert!(
-        bad.is_empty(),
-        "{} of {rows} rows differ from the model, first:\n{}",
-        bad.len(),
-        bad[..bad.len().min(40)].join("\n")
-    );
 }

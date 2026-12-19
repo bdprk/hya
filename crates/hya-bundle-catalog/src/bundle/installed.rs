@@ -27,7 +27,10 @@ pub struct BundleProfileOverrides {
 }
 impl BundleProfileOverrides {
     pub fn allows(&self, profile: &str, id: &str, dedicated: Option<&str>) -> bool {
-        !self.disabled.contains(id)
+        // Temporarily retired in every scope: an existing installation must not override
+        // the core file tools while large stale-anchor edits exceed turn deadlines.
+        id != "hya/hashline"
+            && !self.disabled.contains(id)
             && (dedicated.is_none_or(|name| name == profile) || self.enabled.contains(id))
     }
     pub fn allows_bundle(&self, profile: &str, bundle: &Bundle) -> bool {

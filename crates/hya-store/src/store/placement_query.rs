@@ -22,7 +22,7 @@ impl SessionStore {
         let rows = self
             .run_read_bounded("session_placements", async |conn| {
                 sqlx::query(&format!(
-                    "SELECT s.id, s.parent_id IS NULL AS is_root, s.project_id,
+                    "SELECT s.id, s.parent_id, s.project_id, s.workdir,
                             a.seq AS archive_seq, json_extract(a.payload, '$.type') AS archive_kind
                      FROM session s LEFT JOIN event_log a ON a.seq = (
                         SELECT seq FROM event_log WHERE session_id = s.id AND {ARCHIVE_EVENT}
@@ -45,11 +45,17 @@ impl SessionStore {
                 .map_err(|error| {
                     StoreError::SessionKeyData(format!("invalid project for {id}: {error}"))
                 })?;
+            let parent = row
+                .try_get::<Option<&[u8]>, _>("parent_id")
+                .map_err(sqlite)?
+                .map(decode_session_key)
+                .transpose()?;
             placements.insert(
                 id,
                 SessionPlacement {
-                    is_root: row.try_get("is_root").map_err(sqlite)?,
+                    parent,
                     project,
+                    workdir: row.try_get("workdir").map_err(sqlite)?,
                     archived: row
                         .try_get::<Option<&str>, _>("archive_kind")
                         .map_err(sqlite)?
@@ -69,14 +75,18 @@ impl SessionStore {
                         session,
                         parent,
                         project,
+                        ref workdir,
                         ..
                     } => {
-                        placements.entry(session).or_insert(SessionPlacement {
-                            is_root: parent.is_none(),
-                            project,
-                            archived: false,
-                            archive_seq: EventSeq(0),
-                        });
+                        placements
+                            .entry(session)
+                            .or_insert_with(|| SessionPlacement {
+                                parent,
+                                project,
+                                workdir: workdir.clone(),
+                                archived: false,
+                                archive_seq: EventSeq(0),
+                            });
                         continue;
                     }
                     Event::SessionArchived { .. } => true,

@@ -2236,6 +2236,152 @@ mod projection_contention {
         }
     }
 
+    /// Commit `messages` 512-byte assistant messages, then `extra`.
+    async fn transcript(
+        store: &SessionStore,
+        session: SessionId,
+        messages: usize,
+        extra: Vec<Event>,
+    ) {
+        use hya_domain::domain::{MessageId, PartId, Role};
+        let mut events = Vec::new();
+        for _ in 0..messages {
+            let (id, part) = (MessageId::new(), PartId::new());
+            events.extend([
+                crate::events::started(session, id, Role::Assistant),
+                crate::events::text_start(session, id, part),
+                crate::events::text_delta(session, id, part, "x".repeat(512)),
+            ]);
+        }
+        events.extend(extra);
+        let mut tx = store.begin_transaction().await.unwrap();
+        for event in events {
+            crate::store::append_event_in_transaction(&mut tx, session, event)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_after_released_view_moves_the_transcript() {
+        let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
+        let session = SessionId::new();
+        transcript(&store, session, 1024, Vec::new()).await;
+        let held = store.read_projection_shared(session).await.unwrap();
+        let env = Envelope {
+            seq: EventSeq(held.last_seq + 1),
+            ts_millis: 1,
+            event: title(session, "after".into()).remove(0),
+        };
+        let cache = &store.projections;
+        cache.apply_envelope(session, &env, true);
+        let mut expected = Projection::clone(&held);
+        expected.apply(&env);
+        drop(held);
+        let mut read = None;
+        let bytes = crate::test_alloc::count_allocations(|| {
+            read = cache.get(session);
+        });
+        eprintln!("read after a released view allocated {bytes} bytes");
+        assert!(bytes < 8192, "read copied the transcript: {bytes} bytes");
+        assert_eq!(*read.unwrap().projection, expected);
+    }
+
+    #[tokio::test]
+    async fn dirty_reducer_render_writes_into_an_unshared_view() {
+        let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
+        store
+            .set_stateful_reducers(vec![Gated::new("dirty", 7, None)])
+            .unwrap();
+        let tick = |session| {
+            crate::events::extension(
+                session,
+                "dirty".into(),
+                "tick".into(),
+                serde_json::Value::Null,
+            )
+        };
+        let session = SessionId::new();
+        transcript(&store, session, 1024, vec![tick(session)]).await;
+        let read = store.read_projection_shared(session).await.unwrap();
+        let env = Envelope {
+            seq: EventSeq(read.last_seq + 1),
+            ts_millis: 1,
+            event: tick(session),
+        };
+        drop(read);
+        let cache = &store.projections;
+        cache.apply_envelope(session, &env, true);
+        let mut base = cache.get(session).unwrap();
+        assert!(!base.rendered_clean);
+        let mut rendered = None;
+        let bytes = crate::test_alloc::count_allocations(|| {
+            rendered = Some(futures::executor::block_on(
+                cache.render_async(session, &mut base),
+            ));
+        });
+        eprintln!("dirty render allocated {bytes} bytes");
+        assert!(bytes < 8192, "render copied the transcript: {bytes} bytes");
+        let rendered = rendered.unwrap().unwrap();
+        assert_eq!(rendered.extensions["dirty"], serde_json::json!(7));
+        assert_eq!(rendered.last_seq, env.seq.0);
+        let cached = cache.get(session).unwrap();
+        assert!(cached.rendered_clean);
+        assert!(Arc::ptr_eq(&cached.projection, &rendered));
+        assert_eq!(
+            cached.bytes,
+            Some(crate::store::projection_size::projection_bytes(&rendered))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn read_waits_for_the_reducer_job_instead_of_folding_from_disk() {
+        let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
+        let (entered, running) = oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let gate = Box::new(move || {
+            entered.send(()).unwrap();
+            paused.recv().unwrap();
+        });
+        store
+            .set_stateful_reducers(vec![Gated::new("paused", 1, Some(gate))])
+            .unwrap();
+        let session = SessionId::new();
+        store
+            .append_batch_ok(session, title(session, "base".into()))
+            .await;
+        drop(store.read_projection_shared(session).await.unwrap());
+        let tick = crate::events::extension(
+            session,
+            "paused".into(),
+            "gate".into(),
+            serde_json::Value::Null,
+        );
+        let append = tokio::spawn({
+            let store = store.clone();
+            async move { store.append_event(session, &tick).await }
+        });
+        running.await.unwrap();
+        let mut read = tokio::spawn({
+            let store = store.clone();
+            async move { store.read_projection_shared(session).await }
+        });
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut read).await;
+        resume.send(()).unwrap();
+        assert!(
+            early.is_err(),
+            "read folded from disk during the reducer job"
+        );
+        let (seq, _) = append.await.unwrap().unwrap();
+        let read = read.await.unwrap().unwrap();
+        assert_eq!(read.last_seq, seq.0);
+        assert!(Arc::ptr_eq(
+            &read,
+            &store.read_projection_shared(session).await.unwrap()
+        ));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn submit_publishes_while_a_sqlite_tail_reducer_is_paused() {
         let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
@@ -2303,6 +2449,52 @@ mod projection_contention {
         let projection = store.read_projection_shared(session).await.unwrap();
         assert_eq!(projection.last_seq, events[0].seq.0);
         assert_eq!(projection.session.title.as_deref(), Some("after tail"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn pinned_reducer_batch_leaves_other_sessions_publishing() {
+        let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
+        let (entered, running) = oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let gate = Box::new(move || {
+            entered.send(()).unwrap();
+            paused.recv().unwrap();
+        });
+        store
+            .set_stateful_reducers(vec![Gated::new("pinned", 1, Some(gate))])
+            .unwrap();
+        let [pinned, other] = [SessionId::new(), SessionId::new()];
+        store
+            .projections
+            .pin_session_reducers(pinned, store.projections.stateful());
+        store.set_stateful_reducers(Vec::new()).unwrap();
+        store
+            .append_batch_ok(pinned, title(pinned, "base".into()))
+            .await;
+        drop(store.read_projection_shared(pinned).await.unwrap());
+        let tick = crate::events::extension(
+            pinned,
+            "pinned".into(),
+            "gate".into(),
+            serde_json::Value::Null,
+        );
+        let append = tokio::spawn({
+            let store = store.clone();
+            async move { store.append_event(pinned, &tick).await }
+        });
+        running.await.unwrap();
+        let unrelated = tokio::time::timeout(
+            Duration::from_secs(1),
+            store.append_events(other, title(other, "other".into())),
+        )
+        .await;
+        resume.send(()).unwrap();
+        unrelated
+            .expect("an unrelated append published while a pinned reducer ran")
+            .unwrap();
+        append.await.unwrap().unwrap();
+        let projection = store.read_projection_shared(pinned).await.unwrap();
+        assert_eq!(projection.extensions["pinned"], serde_json::json!(1));
     }
 
     #[tokio::test]
@@ -2572,6 +2764,40 @@ mod projection_contention {
             .unwrap();
         assert_eq!(racing.extensions["versioned"], 2);
         assert_eq!(store.projections.render(session, &warm).unwrap(), racing);
+    }
+
+    #[tokio::test]
+    async fn session_index_seed_adds_its_tail_and_reseeds_after_a_removal() {
+        use crate::store::session_index::SessionSummaryIndex;
+        let (_db, store, _) = Db::open(WRITE_TIMEOUT).await;
+        let created =
+            |session| crate::events::project_session(session, None, "build", "fake", "/tmp");
+        let [kept, grown, added, removed] = std::array::from_fn(|_| SessionId::new());
+        for session in [kept, grown, removed] {
+            store.append_ok(session, &created(session)).await;
+        }
+        let index = SessionSummaryIndex::new();
+        let seed = index.read_seed(&store.read_pool).await.unwrap();
+        store
+            .append_batch_ok(grown, title(grown, "later".into()))
+            .await;
+        store.append_ok(added, &created(added)).await;
+        index.finish_seed(&store.writer_pool, seed).await.unwrap();
+        let full = SessionSummaryIndex::new();
+        let seed = full.read_seed(&store.read_pool).await.unwrap();
+        full.finish_seed(&store.writer_pool, seed).await.unwrap();
+        let listed = index.list_sessions(None).unwrap();
+        assert_eq!(listed.len(), 4);
+        assert_eq!(index.session_info(grown).unwrap().unwrap().events, 2);
+        assert_eq!(Some(listed), full.list_sessions(None));
+
+        let index = SessionSummaryIndex::new();
+        let seed = index.read_seed(&store.read_pool).await.unwrap();
+        store.delete_session(removed).await.unwrap();
+        index.remove_all([removed]);
+        index.finish_seed(&store.writer_pool, seed).await.unwrap();
+        assert_eq!(index.session_info(removed), Some(None));
+        assert_eq!(index.list_sessions(None).unwrap().len(), 3);
     }
 
     #[tokio::test]

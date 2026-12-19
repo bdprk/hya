@@ -85,6 +85,27 @@ test("initialize rejects an installed snapshot with an invalid hook matcher", as
   expect(responses[0]?.error?.message).toContain('PreToolUse matcher "*Edit*" is not a valid regular expression')
 })
 
+test("matching tool hook commands run concurrently", async () => {
+  const flag = path.join(await makeTempDir(), "flag")
+  // The first command only succeeds if the second starts while it waits.
+  const wait = `for i in $(seq 40); do [ -f '${flag}' ] && rm '${flag}' && exit 0; sleep 0.05; done; echo second-never-ran >&2; exit 1`
+  const dir = await makePluginDir({
+    name: "concurrent",
+    hooksJson: {
+      PreToolUse: [{ hooks: [{ type: "command", command: wait }] }, { hooks: [{ type: "command", command: `touch '${flag}'` }] }],
+      PostToolUse: [{ hooks: [{ type: "command", command: wait }, { type: "command", command: `sleep 0.2; touch '${flag}'` }] }],
+    },
+  })
+  const { responses } = await runAdapterInProcess([
+    initializeRequest(1),
+    { jsonrpc: "2.0", id: 2, method: "hook/tool.execute.before", params: { session: "s", message: "m", call: "c", tool: "bash", input: {} } },
+    { jsonrpc: "2.0", id: 3, method: "hook/tool.execute.after", params: { session: "s", message: "m", call: "c", tool: "bash", input: {}, result: { status: "ok", output: "x", time_ms: 1 } } },
+    { jsonrpc: "2.0", id: 4, method: "shutdown", params: {} },
+  ], { argv: ["--plugin-dir", dir] })
+  expect(responses.find((r) => r.id === 2)?.result).toEqual({ outcome: "continue", input: {} })
+  expect(responses.find((r) => r.id === 3)?.result).toMatchObject({ outcome: "continue" })
+})
+
 test("tool.execute.before translates CC block decision and regex matchers to veto, lets non-matching continue, and vetoes on guard failure", async () => {
   const dir = await makePluginDir({
     name: "veto",

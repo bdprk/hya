@@ -6,18 +6,20 @@ Use **hya-bus** when one native extension needs a capability another extension c
 
 Install and sign the bundle as described in [Building bundles](bundles.md). Keep the [Native v3](native-abi.md) entry point. For new inter-plugin calls, publish a contract and use the directory in place of probing bundle names and manually invoking matching hooks. Existing hooks keep their ordering, return and authorization semantics. Session mutations, event reducers, provider streams and permission decisions continue to use the corresponding host interfaces.
 
-Use the source SDK shipped with this host build (layout 4). Depend on `hya-bus` for the public interface. It shares native types and registration macros with `hya-bundle-sdk`, which remains available for existing plugins. Import one entry point per crate. Hosts using layouts 1 through 3 must keep the corresponding source SDK. Layout 4 adds the public hya-bus crate to the shared domain and protocol crates introduced in layout 3.
+Use the [independent SDK release](native-abi.md#1-get-hya-bundle-sdk) (layout 4). Depend on `hya-bus` for the public interface. It shares native types and registration macros with `hya-bundle-sdk`, which remains available for existing plugins. Import one entry point per crate. Older archives (layouts 1–3) do not supply the directory facade.
 
 ```toml
 [dependencies]
-hya-bus = { path = "../sdk/crates/hya-bus" }
+hya-bus = { version = "1", path = "../sdk/crates/hya-bus" }
 ```
+
+The SDK major is a source compatibility boundary, **not** a bus contract or a grant. A consumer built with a newer 1.x SDK can still run without the directory if it declares `16@1` optional and checks `bus::available(ctx)` before use. A required interface must be granted. Discovery still matches an exact operation major, revision and schema digest. Do not infer any of these from the SDK version.
 
 Only trusted native libraries should be loaded. They share the host process. Protocol checks restrict host-mediated operations and cannot sandbox native code.
 
 ## Enable authorized routes
 
-Set `HYA_BUS_POLICY` to the absolute path of a JSON file **before starting the server**. The bus has no routes by default. Each rule names an exact caller and provider, operation, major, revision and SHA-256 digest. An optional `session` restricts that rule to one session ID. The caller and provider must both be present in the bound session view. The following policy permits only the first revision of the sample operation.
+Set `HYA_BUS_POLICY` to the absolute path of a JSON file **before starting the server**. Both server and driver policies must be regular files of at most 1 MiB. Invalid or oversized files grant no routes, including after a reload. The bus has no routes by default. Each rule names an exact caller and provider, operation, major, revision and SHA-256 digest. An optional `session` restricts that rule to one session ID. The caller and provider must both be present in the bound session view. The following policy permits only the first revision of the sample operation.
 
 ```json
 {
@@ -108,6 +110,8 @@ Use discovery when you need to choose a revision, present a choice, or distingui
 A session driver can make multiple calls during its existing run. Keep each call within its own live parent context. Reusing a value such as the contract digest is safe. Caching permissions, native handles or a previous session binding can route work to a retired instance.
 
 The host checks the current project roots and pins the work view for each invocation. It skips skill enumeration for capability calls, since Execute cannot access skills. Lookup walks only the operation bucket, with at most eight accepted revisions per row. It retains the first match inline and continues checking for ties and overflow. A loaded provider without services still passes the retirement, policy, deadline and cancellation checks before Execute. Service providers keep their START barrier.
+
+The wait graph tracks physical instances across sessions. While A waits for B, a reverse B → A call between those same instances returns `Unavailable`, even in an unrelated session. Advisory cancellation cancels borrowed bus calls without expiring the tool's own cleanup scope before its terminal callback.
 
 ### Call one exact capability with binary input and output
 

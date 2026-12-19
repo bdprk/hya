@@ -1,8 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use hya_domain::domain::{
-    AgentName, FinishReason, MessageId, Role, SessionId, ToolCallId, ToolName,
-};
+use hya_domain::domain::{FinishReason, MessageId, Role, SessionId, ToolCallId, ToolName};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -67,13 +65,11 @@ impl SessionEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn run_claimed_shell(
         &self,
         s: SessionId,
         m: MessageId,
         agent: &AgentSpec,
-        agent_override: Option<AgentName>,
         claimed: ClaimedUserTool,
         cancel: CancellationToken,
         lease: Option<TurnLease>,
@@ -109,7 +105,6 @@ impl SessionEngine {
             call: ToolCallId::new(),
             name: claimed.tool,
             input: claimed.input,
-            agent_override,
             error: Arc::clone(&err_slot),
         });
         let finish = self
@@ -132,15 +127,7 @@ impl SessionEngine {
         let lease = self.try_begin_session_turn(s).await?;
         self.prepare_turn_runtime(&lease).await?;
         let claimed = self.claim_shell_command(s, cmd).await?;
-        self.run_claimed_shell(
-            s,
-            MessageId::new(),
-            agent,
-            None,
-            claimed,
-            cancel,
-            Some(lease),
-        )
-        .await
+        self.run_claimed_shell(s, MessageId::new(), agent, claimed, cancel, Some(lease))
+            .await
     }
 }

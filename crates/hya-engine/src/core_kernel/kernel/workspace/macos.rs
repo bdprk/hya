@@ -2,7 +2,9 @@
 //! flushes. EVFILT_VNODE queues changes synchronously, including same-stamp
 //! edits. Directory notes identify only the parent, so diff just its immediate
 //! entries and attach new subtrees before advancing the reader's cut.
-use super::tracking::{MAX_ENTRIES, RETRY_AFTER, Reader, ScanDeadline, allowed, opt, remap};
+use super::tracking::{
+    Failed, MAX_ENTRIES, Reader, ScanDeadline, allowed, backing_off, opt, record_failure, remap,
+};
 use crate::core_kernel::kernel::file_stamp;
 use hashlink::LinkedHashMap;
 use hya_domain::domain::{SessionId, event::FileStamp};
@@ -42,7 +44,7 @@ pub(super) struct Registry {
     pub(super) roots: HashMap<PathBuf, Watch>,
     // Roots whose watch could not be built, and when to try again. Until then
     // callers fall back to polling known files.
-    pub(super) failed: HashMap<PathBuf, Instant>,
+    pub(super) failed: Failed,
 }
 
 type Children = HashMap<OsString, u64>;
@@ -379,7 +381,7 @@ impl Registry {
     // Building a watch walks and registers the whole tree. Bound that walk and
     // back off after a failure so later rounds do not repeat it.
     fn build(&mut self, root: &Path, ex: &[PathBuf]) -> io::Result<Watch> {
-        if self.failed.get(root).is_some_and(|&t| t > Instant::now()) {
+        if backing_off(&self.failed, root) {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "workspace watch is backing off after a failure",
@@ -391,8 +393,7 @@ impl Registry {
                 Ok(watch)
             }
             Err(e) => {
-                self.failed
-                    .insert(root.to_owned(), Instant::now() + RETRY_AFTER);
+                record_failure(&mut self.failed, root);
                 Err(e)
             }
         }

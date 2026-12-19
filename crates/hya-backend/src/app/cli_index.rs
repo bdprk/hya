@@ -117,9 +117,9 @@ pub async fn cli_resolution_for(
         reg.profile_overrides(&profile)
             .await
             .context("read bundle profile overrides")?,
-        reg.verified_cli_entries()
+        reg.cli_entries()
             .await
-            .context("read verified bundle CLI contributions")?,
+            .context("read bundle CLI contributions")?,
     );
     let (active, inactive) = resolve_cli_entries(&all, selection, &profile, &overrides);
     Ok(CliResolution {

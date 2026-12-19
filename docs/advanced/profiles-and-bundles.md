@@ -22,7 +22,7 @@ A distribution profile is a curated list of first-party bundles fetched from the
 | `providers` | Model providers only (`hya/provider-anthropic`, `hya/provider-google`, `hya/provider-openai`, `hya/provider-grok`, `hya/openai-oauth`) |
 | `tui` | Core agents, skills, commands, and `hya/basic-tui-components` |
 
-No profile includes `hya/hashline`, which replaces the core file tools with `LINE#HASH` anchor tools. Install it on its own with `hya bundle install hya/hashline -y`.
+`hya/hashline` is temporarily deprecated and disabled, including for existing installations. The built-in file tools remain available without a bundle.
 
 Switch or populate a distribution profile anytime without reinstalling the `hya` binary:
 
@@ -206,6 +206,8 @@ hya bundle install --scope project --claude ./my-claude-plugin
 Hya imports `agents/*.md`, `skills/*/SKILL.md`, `commands/*.md`, `.mcp.json`, and standard lifecycle hooks (`PreToolUse`, `PostToolUse`, `PreCompact`, `SessionStart`, `SessionEnd`) automatically.
 
 Tool hook `matcher` values follow Claude Code: `""` or `*` matches every tool, a list of names separated by `|` or `,` matches those names exactly, and any other value is an unanchored JavaScript regular expression (`mcp__.*`, `^Notebook`). A plugin whose matcher is not a valid regular expression is rejected.
+
+As in Claude Code, all commands that match one hook event start at once, so a command must not depend on another running first. For `PreToolUse`, any command that fails or vetoes blocks the tool call.
 
 ### Single-file catalogs (`registry.json`)
 

@@ -20,7 +20,7 @@ use crate::cli_args::{
 };
 use crate::jobj;
 use crate::relay_net::client::{Binding, ClientConfig, ClientError, ProbeFailureKind, RelayClient};
-use crate::relay_net::device::Device;
+use crate::relay_net::device::{Device, Ticket};
 use crate::relay_net::link::{RelayAddress, RelayLink, Transport, redact_input};
 use crate::relay_net::proto::RelayErrorCode;
 use crate::relay_net::proxy::{ProxyLimits, STREAM_IDLE_MESSAGE};
@@ -158,7 +158,7 @@ trait BridgeIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> BridgeIo for T {}
 struct Shared {
     session: [u8; 32],
-    device: Option<(Device, String)>,
+    device: Option<(Device, Ticket)>,
     client: RelayClient,
     link: RelayLink,
     log: Log,
@@ -171,7 +171,7 @@ impl Shared {
     async fn open(&self) -> Result<Box<dyn BridgeIo>, (u8, String)> {
         if let Some((device, ticket)) = &self.device {
             return device
-                .open_in(ticket, &self.session)
+                .open_in(ticket, &self.client, &self.session)
                 .await
                 .map(|t| Box::new(t) as Box<dyn BridgeIo>)
                 .map_err(|e| (3, format!("paired tunnel: {e}")));
@@ -254,7 +254,8 @@ impl Bridge {
     }
 
     pub(crate) async fn paired(device: Device, ticket: String) -> Result<Self> {
-        let link = crate::relay_net::device::Ticket::parse(&ticket, false)?.route()?;
+        let ticket = Ticket::parse(&ticket, false)?;
+        let link = ticket.route()?;
         Self::start_inner(
             link,
             BridgeOptions::default(),
@@ -267,7 +268,7 @@ impl Bridge {
         link: RelayLink,
         opts: BridgeOptions,
         log: Log,
-        device: Option<(Device, String)>,
+        device: Option<(Device, Ticket)>,
     ) -> Result<Self> {
         check_loopback(opts.listen)?;
         let lis = TcpListener::bind(opts.listen).await?;
@@ -276,8 +277,12 @@ impl Bridge {
         let proxy = red
             .rsplit_once('/')
             .map_or(red.clone(), |(p, _)| p.to_owned());
-        let client = RelayClient::from_link(&link, opts.client)
-            .map_err(|e| anyhow::anyhow!("relay {proxy}: {e}"))?;
+        // Paired streams share the ticket's client and its relay connection.
+        let client = match &device {
+            Some((_, ticket)) => ticket.client()?,
+            None => RelayClient::from_link(&link, opts.client)
+                .map_err(|e| anyhow::anyhow!("relay {proxy}: {e}"))?,
+        };
         let ch = client
             .binding()
             .await

@@ -1809,9 +1809,9 @@ impl BundleRegistry {
         .await
     }
 
-    /// Display-only catalogs for `hya bundle list`, `search`, and
-    /// `GET /v2/bundles`. Serves rows from the listing cache and decodes
-    /// `prepared_bytes` only for misses, then backfills them best-effort.
+    /// Display-only catalogs for `hya bundle list`, `search`, `GET /v2/bundles`
+    /// and [`Self::cli_entries`]. Serves rows from the listing cache and
+    /// decodes `prepared_bytes` only for misses, then backfills them best-effort.
     /// Catalogs come in no particular order.
     /// It never reads archives, verifies trust, or touches native libraries:
     /// every catalog reports `TrustTier::Local` and must not be used to load
@@ -1904,18 +1904,19 @@ impl BundleRegistry {
         Ok(())
     }
 
-    pub async fn verified_cli_entries(
-        &self,
-    ) -> Result<Vec<BundleCliCacheEntry>, BundleRegistryError> {
-        Ok(self
-            .snapshot_with_catalogs()
-            .await?
-            .bundles
+    /// CLI contributions of every readable installed bundle, from the listing
+    /// cache. They only build the command tree: a mounted command runs through
+    /// the verified runtime. Verification never changes these fields, so
+    /// hashing and verifying every archive here would buy nothing.
+    pub async fn cli_entries(&self) -> Result<Vec<BundleCliCacheEntry>, BundleRegistryError> {
+        let mut catalogs = self.listing_catalogs().await?.0;
+        catalogs.sort_unstable_by(|a, b| a.bundle().identity().id.cmp(&b.bundle().identity().id));
+        Ok(catalogs
             .into_iter()
-            .map(|loaded| {
-                let bundle = loaded.prepared.bundle();
+            .map(|prepared| {
+                let bundle = prepared.bundle();
                 BundleCliCacheEntry {
-                    bundle_id: loaded.record.bundle_id,
+                    bundle_id: bundle.identity().id.clone(),
                     dedicated_profile: bundle.profile().map(|p| p.name.clone()),
                     overrides: bundle.overrides().map(ToOwned::to_owned),
                     requires: bundle.requires().to_vec(),

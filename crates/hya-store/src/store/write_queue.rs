@@ -1022,9 +1022,10 @@ impl WriteQueue {
         (inner.session_epoch(session) == epoch).then_some(projection)
     }
 
-    /// Like [`Self::cached_base`], but if `session` is momentarily in the middle
-    /// of RAM publication (~tens of microseconds), waits briefly for publication
-    /// to finish rather than triggering an expensive SQLite disk fold.
+    /// Like [`Self::cached_base`], but if `session` is in the middle of
+    /// publication, waits for it rather than triggering an expensive SQLite
+    /// disk fold: briefly for RAM publication (~tens of microseconds), and
+    /// for the latest reducer job, which holds the session's cache entry.
     pub(crate) async fn cached_base_async(
         &self,
         session: SessionId,
@@ -1036,16 +1037,24 @@ impl WriteQueue {
         let notified = inner.queue_progress.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let should_wait = {
+        let reducer_job = {
             let st = inner.state();
-            !inner.identity_halted.load(Ordering::Acquire)
-                && st.flush_halted.is_none()
-                && st.publishing_sessions.contains(&session)
+            if inner.identity_halted.load(Ordering::Acquire)
+                || st.flush_halted.is_some()
+                || !st.publishing_sessions.contains(&session)
+            {
+                drop(st);
+                return self.cached_base(session);
+            }
+            st.reducer_tails
+                .get(&session)
+                .map(|(_, published)| published.clone())
         };
-        if !should_wait {
-            return self.cached_base(session);
+        if let Some(published) = reducer_job {
+            let _ = published.await;
+        } else {
+            let _ = tokio::time::timeout(Duration::from_millis(5), notified).await;
         }
-        let _ = tokio::time::timeout(Duration::from_millis(5), notified).await;
         self.cached_base(session)
     }
 
@@ -1267,18 +1276,30 @@ impl WriteQueue {
         Ok(guard)
     }
 
-    /// Lazily seed the in-memory session summary index under the writer barrier
-    /// so non-empty databases skip the full-log `GROUP BY` scan at `connect()`.
-    pub(crate) async fn ensure_session_index_seeded(&self) -> Result<(), StoreError> {
+    /// Lazily seed the in-memory session summary index so non-empty databases
+    /// skip the full-log `GROUP BY` scan at `connect()`. The scan reads a
+    /// snapshot from `reads`; the writer barrier covers only the later tail.
+    pub(crate) async fn ensure_session_index_seeded(
+        &self,
+        reads: &sqlx::SqlitePool,
+    ) -> Result<(), StoreError> {
         let inner = &self.0.0;
         if inner.session_index.is_enabled() || inner.session_index.is_permanently_disabled() {
             return Ok(());
         }
+        let _seeding = inner.session_index.seeding.lock().await;
+        if inner.session_index.is_enabled() || inner.session_index.is_permanently_disabled() {
+            return Ok(());
+        }
+        let seed = inner.session_index.read_seed(reads).await?;
         let _guard = self.acquire_raw_barrier().await?;
         if inner.session_index.is_enabled() || inner.session_index.is_permanently_disabled() {
             return Ok(());
         }
-        inner.session_index.seed_from_pool(&inner.writer_pool).await
+        inner
+            .session_index
+            .finish_seed(&inner.writer_pool, seed)
+            .await
     }
 
     /// Wait for queued appends ahead to complete, then acquire an exclusive writer tx and guard.
@@ -2118,7 +2139,7 @@ async fn encode_snapshot_background(
 ) {
     let waiter = request.and_then(|request| request.waiter);
     let generation = inner.projections.reducers_epoch();
-    let Some((base, epoch)) = inner
+    let Some((mut base, epoch)) = inner
         .projections
         .periodic_snapshot(session)
         .filter(|(_, epoch)| *epoch == generation)
@@ -2156,7 +2177,7 @@ async fn encode_snapshot_background(
     }
     #[cfg(test)]
     inner.snapshot_encodes.fetch_add(1, Ordering::Relaxed);
-    let view = match inner.projections.render_async(session, &base).await {
+    let view = match inner.projections.render_async(session, &mut base).await {
         Ok(view) => view,
         Err(error) => {
             tracing::debug!(%session, %error, "periodic snapshot not rendered");
@@ -2532,8 +2553,13 @@ async fn publish_batch(
             st.next_seq = st.next_seq.max(seq);
             inner.fence_session(session);
             st.publishing_sessions.insert(session);
+            // Route with the session's pinned registry so its reducers run in
+            // a job, not synchronously under the publication lock.
+            let session_registry = inner.projections.registry_for(session);
             if st.reducer_tails.contains_key(&session)
-                || events.iter().any(|event| registry.route(event).is_some())
+                || events
+                    .iter()
+                    .any(|event| session_registry.route(event).is_some())
             {
                 let (done, published) = oneshot::channel();
                 let published = published.shared();

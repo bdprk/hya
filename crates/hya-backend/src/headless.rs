@@ -18,6 +18,7 @@ use crate::signals::{Signals, StopSignal, exit_if_stopped, exit_stopped};
 use crate::store::{SessionStore, StoreError};
 use crate::tool::deadline::shutdown_background_jobs;
 use crate::{bundle_cli, daemon, jobj};
+use hya_engine::core_kernel::kernel::round_retry::{self as retry, RoundRetry};
 
 const POLL: Duration = Duration::from_millis(250);
 struct HeadlessRt {
@@ -282,13 +283,25 @@ impl<W: Write> JsonStream<W> {
         self.print(env)?;
         Ok(())
     }
+    /// The stream's unprinted events. Lists sequence numbers first, so a stream
+    /// the live feed kept complete decodes nothing. A single session decodes
+    /// from its first unprinted event; a tree still replays whole.
     async fn replay(&self, st: &SessionStore, bounded: bool) -> Result<Vec<Envelope>, StoreError> {
         let (t, is_tree) = (st.read_timeout(), self.tree.is_some());
         let fut = async {
+            let seqs = if is_tree {
+                st.tree_event_seqs(self.root).await?
+            } else {
+                st.event_seqs(self.root).await?
+            };
+            let Some(first) = seqs.into_iter().find(|s| !self.printed.contains(&s.0)) else {
+                return Ok(Vec::new());
+            };
             if is_tree {
                 st.replay_tree(self.root).await
             } else {
-                st.replay(self.root).await
+                st.replay_page(self.root, first.0.saturating_sub(1), 0)
+                    .await
             }
         };
         if !bounded {
@@ -520,8 +533,15 @@ impl Asks {
 
 /// The stderr line for a model round the engine will retry, so a text-mode
 /// run that waits on provider retries does not look stuck.
+fn retry_text(r: RoundRetry) -> String {
+    if r.error.is_empty() {
+        format!("hya: {}", r.summary())
+    } else {
+        format!("hya: {}: {}", r.summary(), r.error)
+    }
+}
+
 fn retry_line(env: &Envelope, session: SessionId) -> Option<String> {
-    use hya_engine::core_kernel::kernel::round_retry::RoundRetry;
     let Event::Extension {
         session: s,
         bundle,
@@ -531,12 +551,20 @@ fn retry_line(env: &Envelope, session: SessionId) -> Option<String> {
     else {
         return None;
     };
-    let r = RoundRetry::parse(bundle, kind, payload).filter(|_| *s == session)?;
-    Some(if r.error.is_empty() {
-        format!("hya: {}", r.summary())
-    } else {
-        format!("hya: {}: {}", r.summary(), r.error)
-    })
+    RoundRetry::parse(bundle, kind, payload)
+        .filter(|_| *s == session)
+        .map(retry_text)
+}
+
+fn remote_retry_line(ev: &pb::StreamEvent) -> Option<String> {
+    let Some(pb::stream_event::Payload::ExtensionEvent(x)) = &ev.payload else {
+        return None;
+    };
+    if x.bundle != retry::BUNDLE || x.kind != retry::KIND {
+        return None;
+    }
+    let payload = serde_json::to_value(x.payload.as_ref()?).ok()?;
+    RoundRetry::parse(&x.bundle, &x.kind, &payload).map(retry_text)
 }
 
 /// Prints retry lines for `session` from the live bus until aborted.
@@ -582,30 +610,28 @@ async fn routed_exec(
     let id = if let Some(ex) = session {
         ex
     } else if cont {
-        let mut page = None;
-        let mut latest = None;
+        // The server lists sessions newest first, so the first match is the latest.
+        let mut page = pb::PageRequest {
+            limit: 500,
+            ..Default::default()
+        };
         loop {
-            let resp = sdk.list_sessions(page).await.map_err(sdk_err)?;
-            let roots = resp
+            let resp = sdk
+                .list_sessions(Some(page.clone()))
+                .await
+                .map_err(sdk_err)?;
+            if let Some(s) = resp
                 .sessions
                 .into_iter()
-                .filter(|s| s.parent.is_empty() && s.workdir == wd);
-            latest = latest.into_iter().chain(roots).max_by_key(|s| {
-                s.time_created
-                    .as_ref()
-                    .map_or((0, 0), |t| (t.seconds, t.nanos))
-            });
+                .find(|s| s.parent.is_empty() && s.workdir == wd)
+            {
+                break s.id;
+            }
             let Some(info) = resp.page.filter(|p| p.has_more) else {
-                break;
+                bail!("no active session found for {wd} to --continue");
             };
-            page = Some(pb::PageRequest {
-                cursor: info.next_cursor,
-                ..Default::default()
-            });
+            page.cursor = info.next_cursor;
         }
-        latest
-            .map(|s| s.id)
-            .with_context(|| format!("no active session found for {wd} to --continue"))?
     } else {
         create_remote_session(&sdk, &wd, model).await?
     };
@@ -618,6 +644,12 @@ async fn routed_exec(
         };
         sdk.update_session(req).await.map_err(sdk_err)?;
     }
+    // Text mode reports only this run's retries, not a resumed session's history.
+    let mut retries_since = if json {
+        None
+    } else {
+        Some(sdk.get_session(&id).await.map_err(sdk_err)?.last_seq)
+    };
     let kind = pb::create_turn_request::Kind::Prompt(pb::PromptTurn {
         text: prompt,
         ..Default::default()
@@ -635,12 +667,6 @@ async fn routed_exec(
     let mut sigs = Signals::install()?;
     let mut printer = json.then(|| JsonStream::new(std::io::stdout(), sid, None));
     let (mut since, mut asks, mut stop, mut idle) = (0u64, Asks::new(id.clone()), None, 0u8);
-    // Text mode reports only this run's retries, not a resumed session's history.
-    let mut retries_since = if json {
-        None
-    } else {
-        replay_remote(&sdk, &id, 0).await.ok().map(|(_, next)| next)
-    };
     let info = loop {
         if let Some(p) = printer.as_mut() {
             let (envs, next) = replay_remote(&sdk, &id, since).await?;
@@ -650,12 +676,12 @@ async fn routed_exec(
             p.out.flush()?;
             since = next;
         } else if let Some(from) = retries_since
-            && let Ok((envs, next)) = replay_remote(&sdk, &id, from).await
+            && let Ok(r) = sdk.list_events(&id, from).await
         {
-            for l in envs.iter().filter_map(|e| retry_line(e, sid)) {
+            for l in r.events.iter().filter_map(remote_retry_line) {
                 eprintln!("{l}");
             }
-            retries_since = Some(next);
+            retries_since = Some(r.next_seq.max(from));
         }
         asks.reject_pending(&sdk).await;
         tokio::select! {
@@ -683,7 +709,7 @@ async fn routed_exec(
     };
     let failed = info.state == pb::TurnState::Failed as i32;
     if let Some(mut p) = printer.take() {
-        for e in &replay_remote(&sdk, &id, 0).await?.0 {
+        for e in &replay_remote(&sdk, &id, since).await?.0 {
             p.print(e)?;
         }
         p.out.flush()?;
@@ -821,18 +847,19 @@ pub(crate) async fn exec_entry(run: ExecRun, db: &str, flags: RunFlags) -> Resul
                 let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
                 let mut list = store.list_sessions().await?;
                 list.sort_by_key(|a| std::cmp::Reverse(a.started_millis));
-                let mut matched = None;
-                for row in list {
-                    let p = store.read_projection_shared(row.session).await?;
-                    if p.session.parent.is_some() || p.session.archived_at_millis().is_some() {
-                        continue;
-                    }
-                    if p.session.workdir.as_deref() == Some(cwd.as_str()) {
-                        matched = Some(row.session);
-                        break;
-                    }
-                }
-                Some(matched.context("no active session found to --continue")?)
+                // The newest unarchived root of this directory, read from placements
+                // without folding any session's log.
+                let places = store.session_placements().await?;
+                let matched = list.into_iter().find(|row| {
+                    places
+                        .get(&row.session)
+                        .is_some_and(|p| p.parent.is_none() && !p.archived && p.workdir == cwd)
+                });
+                Some(
+                    matched
+                        .context("no active session found to --continue")?
+                        .session,
+                )
             } else {
                 None
             };
@@ -918,8 +945,15 @@ async fn cmd_exec(
                 tx,
             )
         });
-        let retries = (output == ExecOutput::Transcript)
-            .then(|| print_retries(eng.bus().subscribe(), session));
+        let retries = (output == ExecOutput::Transcript).then(|| {
+            let rx = eng
+                .bus()
+                .subscribe_filtered(std::sync::Arc::new(move |e: &Envelope| {
+                    matches!(&e.event, Event::Extension { session: s, bundle, kind, .. }
+                    if *s == session && bundle == retry::BUNDLE && kind == retry::KIND)
+                }));
+            print_retries(rx, session)
+        });
         let cancel = CancellationToken::new();
         let (turn, stop) = rt
             .run_work(&mut sigs, &cancel, || {
@@ -1386,5 +1420,29 @@ mod tests {
                 && !p.print(&env(3, s)).unwrap()
         );
         assert_eq!(String::from_utf8(p.out).unwrap().lines().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn json_catch_up_decodes_only_from_the_first_unprinted_event() {
+        let st = SessionStore::connect_memory().await.unwrap();
+        let (s, other) = (SessionId::new(), SessionId::new());
+        for i in 0..4 {
+            for id in [s, other] {
+                let title = Event::SessionTitled {
+                    session: id,
+                    title: format!("t{i}"),
+                };
+                st.append_events(id, vec![title]).await.unwrap();
+            }
+        }
+        let all = st.replay(s).await.unwrap();
+        let mut p = JsonStream::new(Vec::<u8>::new(), s, None);
+        for e in &all {
+            p.print(e).unwrap();
+        }
+        assert!(p.replay(&st, true).await.unwrap().is_empty());
+        p.printed.remove(&all[1].seq.0);
+        let seqs = |envs: &[Envelope]| envs.iter().map(|e| e.seq).collect::<Vec<_>>();
+        assert_eq!(seqs(&p.replay(&st, true).await.unwrap()), seqs(&all[1..]));
     }
 }

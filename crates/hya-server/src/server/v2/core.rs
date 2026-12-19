@@ -1,26 +1,27 @@
 //! `/v2` core endpoints: process/bootstrap/hydrate, project/trust/VCS, sessions, and turns.
 
 use hya_session::store::application::with_interactive_reads;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use hya_api::v2 as pb;
-use hya_domain::domain::{ModelRef, ProjectId, SessionId};
+use hya_domain::domain::{ModelRef, ProjectId, Projection, SessionId};
 use serde_json::Value;
 
 use crate::app::commands::CatalogPlace;
-use crate::app::session_reader::{ScannedRow, SessionOwner, SessionReader, SessionStatus};
+use crate::app::session_reader::{PlacedRow, SessionOwner, SessionReader, SessionStatus};
 use crate::app::vcs::Change;
 use crate::engine::{CatalogScope, context_file_entries};
 use crate::server::watchers::Wait;
 use crate::server::{AppState, ServerState, SharedState};
 use crate::tool::ProjectTrust;
 use hya_app::app::projects::canonical_workdir;
-use hya_session::store::{Project, normalize_project_path};
+use hya_session::store::{Project, SessionInfo, normalize_project_path};
 
 use super::{
     Json, QMap, V2Error, V2Res, body_or_default, catalog, convert, drain, ep, extra, paginate,
@@ -241,7 +242,9 @@ ep!(bootstrap(st, query req: pb::GetBootstrapRequest) -> pb::Bootstrap {
     build_bootstrap(&st, &place, agents, cmds.0, catalog::skill_listing(&st, &place).0, Vec::new(), rules).await
 });
 
-fn pick_newest<'a>(it: impl IntoIterator<Item = &'a ScannedRow>) -> Option<&'a ScannedRow> {
+fn pick_newest<'a, T>(
+    it: impl IntoIterator<Item = &'a (SessionInfo, T)>,
+) -> Option<&'a (SessionInfo, T)> {
     it.into_iter().fold(None, |b, e| match b {
         Some(c) if c.0.updated_millis >= e.0.updated_millis => Some(c),
         _ => Some(e),
@@ -313,45 +316,47 @@ fn collect_trust(
     }
     Ok((entries, trusted))
 }
-fn pick_project_default<'a>(
-    scanned: &'a [ScannedRow],
+/// The newest durable root of the Project, preferring roots whose tree has a
+/// pending interaction. Loads projections only to skip ephemeral candidates.
+async fn pick_project_default<'a>(
+    st: &ServerState,
+    placed: &'a [PlacedRow],
     proj_id: ProjectId,
     interactions: &[pb::Interaction],
-) -> Option<&'a ScannedRow> {
-    let asks: HashSet<_> = interactions
+) -> Result<Option<(&'a SessionInfo, Arc<Projection>)>, V2Error> {
+    let parents: HashMap<_, _> = placed
         .iter()
-        .filter(|a| !a.session.is_empty())
-        .map(|a| a.session.as_str())
+        .filter_map(|(r, p)| Some((r.session, p.as_ref()?.parent)))
         .collect();
-    let proj_rows: Vec<_> = scanned
+    let waiting: HashSet<_> = interactions
         .iter()
-        .filter(|(_, p)| p.session.project == Some(proj_id))
-        .collect();
-    let durable: Vec<_> = proj_rows
-        .iter()
-        .copied()
-        .filter(|(_, p)| p.session.parent.is_none() && !p.session.ephemeral)
-        .collect();
-    let waiting = (!asks.is_empty()).then(|| {
-        durable.iter().copied().filter(|(root, _)| {
-            let (mut tree, mut chg) = (HashSet::from([root.session]), true);
-            while chg {
-                chg = false;
-                for (r, p) in &proj_rows {
-                    if let Some(par) = p.session.parent
-                        && tree.contains(&par)
-                        && tree.insert(r.session)
-                    {
-                        chg = true;
-                    }
-                }
-            }
-            tree.iter().any(|id| asks.contains(id.to_string().as_str()))
+        .filter_map(|a| parse_session(&a.session).ok())
+        .filter_map(|s| {
+            // Bounded: a stored parent can point back to its own session.
+            std::iter::successors(Some(s), |c| parents.get(c).copied().flatten())
+                .take(parents.len() + 1)
+                .last()
         })
-    });
-    waiting
-        .and_then(pick_newest)
-        .or_else(|| pick_newest(durable))
+        .collect();
+    let mut roots: Vec<_> = placed
+        .iter()
+        .filter(|(_, p)| {
+            p.as_ref()
+                .is_some_and(|p| p.parent.is_none() && p.project == Some(proj_id))
+        })
+        .map(|(r, _)| r)
+        .collect();
+    // Stable, so ties keep listing order like `pick_newest`.
+    roots.sort_by_key(|r| std::cmp::Reverse(r.updated_millis));
+    let asked = roots.iter().filter(|r| waiting.contains(&r.session));
+    let candidates: Vec<&SessionInfo> = asked.chain(&roots).copied().collect();
+    for r in candidates {
+        let p = st.proj(r.session).await?;
+        if !p.session.ephemeral {
+            return Ok(Some((r, p)));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) async fn hydrate_tui(
@@ -412,12 +417,12 @@ pub(super) async fn hydrate_tui(
         location_info(&st, place.workdir()),
     );
     let reader = st.reader();
-    let (agents, cmds, interactions, saved_rules, scanned, tui_ext, bundles, info_ctx) = tokio::join!(
+    let (agents, cmds, interactions, saved_rules, placed, tui_ext, bundles, info_ctx) = tokio::join!(
         catalog::agent_rows(&st, &place),
         catalog::command_listing(&st, &place, None),
         extra::all_interactions(&st),
         catalog::saved_rule_rows(&st),
-        reader.scan(None),
+        reader.placed(),
         catalog::tui_extension_rows(&st, &place, &known),
         catalog::bundle_summaries(&st, place.workdir()),
         reader.batch(),
@@ -426,10 +431,10 @@ pub(super) async fn hydrate_tui(
         agents,
         (commands, command_diagnostics),
         saved_rules,
-        scanned,
+        placed,
         tui_extensions,
         mut info_ctx,
-    ) = (agents?, cmds?, saved_rules?, scanned?, tui_ext?, info_ctx?);
+    ) = (agents?, cmds?, saved_rules?, placed?, tui_ext?, info_ctx?);
     if let (Some(p), Some(w)) = (active_model.as_ref(), canonical_dir.as_deref())
         && let Ok(b) = place.bind(st.command_catalog()).await
     {
@@ -445,12 +450,16 @@ pub(super) async fn hydrate_tui(
         saved_rules,
     )
     .await;
-    let active_rows: Vec<_> = scanned
+    let active: Vec<SessionInfo> = placed
         .iter()
-        .filter(|(_, p)| !p.session.is_archived())
+        .filter(|(_, p)| !p.as_ref().is_some_and(|p| p.archived))
         .take(500)
+        .map(|(r, _)| r.clone())
         .collect();
-    let mut sessions = info_ctx.render(&active_rows).await?;
+    let active_rows = reader.load(active).await?;
+    let mut sessions = info_ctx
+        .render(&active_rows.iter().collect::<Vec<_>>())
+        .await?;
     let (
         mut init_id,
         mut init_info,
@@ -483,16 +492,16 @@ pub(super) async fn hydrate_tui(
         }
     } else if !req.resume_picker && req.continue_session {
         if let Some(pid) = active_model.as_ref().map(|p| p.id) {
-            let matching = scanned.iter().filter(|(_, p)| {
-                p.session.parent.is_none()
-                    && !p.session.is_archived()
-                    && p.session.project == Some(pid)
+            let matching = placed.iter().filter(|(_, p)| {
+                p.as_ref()
+                    .is_some_and(|p| p.parent.is_none() && !p.archived && p.project == Some(pid))
             });
-            if let Some((r, p)) = pick_newest(matching) {
+            if let Some((r, _)) = pick_newest(matching) {
+                let p = st.proj(r.session).await?;
                 let info = info_ctx
-                    .render_one(r.session, p, (r.started_millis, r.updated_millis))
+                    .render_one(r.session, &p, (r.started_millis, r.updated_millis))
                     .await?;
-                (init_id, init_info, init_proj) = (Some(r.session), Some(info), Some(p.clone()));
+                (init_id, init_info, init_proj) = (Some(r.session), Some(info), Some(p));
             } else {
                 init_missing = " · no earlier session in this project".into();
             }
@@ -508,7 +517,7 @@ pub(super) async fn hydrate_tui(
         && !req.remote
         && let Some(proj) = active_model.as_ref()
     {
-        if let Some((r, p)) = pick_project_default(&scanned, proj.id, &interactions) {
+        if let Some((r, p)) = pick_project_default(&st, &placed, proj.id, &interactions).await? {
             let (info, proj_arc) = if p.session.is_archived() && req.unarchive_initial {
                 st.engine.unarchive_session(r.session).await?;
                 let fresh = st.proj(r.session).await?;
@@ -525,11 +534,11 @@ pub(super) async fn hydrate_tui(
                     Some(i) => i,
                     None => {
                         info_ctx
-                            .render_one(r.session, p, (r.started_millis, r.updated_millis))
+                            .render_one(r.session, &p, (r.started_millis, r.updated_millis))
                             .await?
                     }
                 };
-                (i, p.clone())
+                (i, p)
             };
             prepend_session(&mut sessions, &info);
             (init_id, init_info, init_proj, init_resumed) =

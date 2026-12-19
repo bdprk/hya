@@ -320,37 +320,16 @@ impl StoreHostAdapter {
         })
     }
     pub async fn allowed_workspace_roots(&self) -> Result<Vec<PathBuf>, HostError> {
-        let mut roots = BTreeSet::new();
-        let projects = self
-            .store
-            .list_projects()
-            .await
-            .map_err(|e| HostError::Storage(e.to_string()))?;
-        for sum in projects {
-            roots.extend(
-                sum.project
-                    .roots
-                    .into_iter()
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_absolute()),
-            );
-        }
-        let sessions = self
-            .store
-            .list_sessions()
-            .await
-            .map_err(|e| HostError::Storage(e.to_string()))?;
-        for info in sessions {
-            if let Ok(p) = self.store.read_projection_core(info.session).await
-                && !p.session.is_archived()
-                && let Some(wd) = p.session.workdir.as_deref()
-            {
-                let path = PathBuf::from(wd);
-                if path.is_absolute() {
-                    roots.insert(path);
-                }
-            }
-        }
+        let storage = |e: StoreError| HostError::Storage(e.to_string());
+        let projects = self.store.list_projects().await.map_err(storage)?;
+        let workdirs = self.store.unarchived_workdirs().await.map_err(storage)?;
+        let roots: BTreeSet<_> = projects
+            .into_iter()
+            .flat_map(|sum| sum.project.roots)
+            .chain(workdirs)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .collect();
         Ok(roots.into_iter().collect())
     }
     pub async fn get_state(

@@ -423,17 +423,17 @@ impl JobHub {
             off += chunk.len() as u64;
             let full = chunk.len() as u64 == WATCH_CHUNK;
             partial.extend_from_slice(&chunk);
-            let mut lines = Vec::new();
-            while let Some(i) = partial.iter().position(|&b| b == b'\n') {
-                let rest = partial.split_off(i + 1);
-                lines.push(std::mem::replace(&mut partial, rest));
-            }
-            if partial.len() > MAX_LINE_BYTES || (ended && !full && !partial.is_empty()) {
-                lines.push(std::mem::take(&mut partial));
-            }
-            let hits: Vec<String> = lines
+            let cut = partial
                 .iter()
-                .map(|l| String::from_utf8_lossy(l))
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |i| i + 1);
+            let mut rest = partial.split_off(cut);
+            if rest.len() > MAX_LINE_BYTES || (ended && !full && !rest.is_empty()) {
+                partial.append(&mut rest);
+            }
+            let hits: Vec<String> = partial
+                .split_inclusive(|&b| b == b'\n')
+                .map(String::from_utf8_lossy)
                 .map(|l| {
                     l.trim_end_matches(['\n', '\r'])
                         .replace('\r', "")
@@ -442,6 +442,7 @@ impl JobHub {
                 .filter(|l| re.is_match(l))
                 .map(|l| l.chars().take(MAX_MATCH_LINE_CHARS).collect())
                 .collect();
+            partial = rest;
             if !hits.is_empty() {
                 let wake = {
                     let mut map = self.lock();
@@ -1067,6 +1068,55 @@ mod tests {
         assert!(left.take_notices(session).await.is_none());
         assert!(right.take_notices(session).await.is_some());
         assert!(right.take_notices(session).await.is_none());
+    }
+
+    #[allow(clippy::unwrap_used)]
+    #[tokio::test]
+    async fn notify_matches_complete_lines_and_the_final_partial_one() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("out.log");
+        std::fs::write(&log, "a\nREADY 1\r\nb\nREADY 2\npart").unwrap();
+        let hub = Arc::new(JobHub::default());
+        let session = SessionId::new();
+        let (finish, done) = oneshot::channel();
+        hub.register(NewJob {
+            session,
+            root: true,
+            service: false,
+            id: "job".into(),
+            call: None,
+            command: "test".into(),
+            cwd: String::new(),
+            pgid: 0,
+            output_path: log.clone(),
+            stop: CancellationToken::new(),
+            done,
+            sink: None,
+            input: None,
+            notify: Some(regex::Regex::new("READY").unwrap()),
+        })
+        .await;
+        let matches = || hub.lock()[&session].jobs["job"].matches.clone();
+        let wait_for = |n: usize| async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while matches().len() < n {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        wait_for(2).await;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(b"ial READY 3")
+            .unwrap();
+        assert!(finish.send((Some(0), JobEndReason::Exited)).is_ok());
+        wait_for(3).await;
+        assert_eq!(matches(), ["READY 1", "READY 2", "partial READY 3"]);
     }
 
     #[tokio::test]

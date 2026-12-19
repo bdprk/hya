@@ -263,16 +263,14 @@ def parse_checksum_file(
         return parse_checksum_text(fh.read(), path, expected_names)
 
 
-def expected_asset_groups(
-    version: str, abi_version: str, sdk_version: str
-) -> tuple[list[str], list[tuple[str, str]]]:
+def expected_asset_groups(version: str, abi_version: str) -> tuple[list[str], list[tuple[str, str]]]:
+    """Expected host release assets (no Native SDK archive)."""
     data_files = ["SHA256SUMS", "ABI-SDK-SHA256SUMS", "release-manifest.json"]
     sig_pairs = [(f"{name}.sigstore.json", name) for name in ("SHA256SUMS", "release-manifest.json")]
     for t in TARGETS:
         kit = f"hya-abi-v3-kit-{abi_version}-{t}.tar.gz"
-        sdk = f"hya-abi-v3-sdk-{sdk_version}-{t}.tar.gz"
-        data_files.extend([f"hya-{version}-{t}.tar.xz", kit, sdk, f"abi-manifest-{t}.json"])
-        sig_pairs.extend([(f"{kit}.sigstore.json", kit), (f"{sdk}.sigstore.json", sdk)])
+        data_files.extend([f"hya-{version}-{t}.tar.xz", kit, f"abi-manifest-{t}.json"])
+        sig_pairs.append((f"{kit}.sigstore.json", kit))
     return data_files, sig_pairs
 
 
@@ -317,11 +315,9 @@ def verify_target_abi_manifests(
     *,
     target: str,
     standalone_bytes: bytes,
-    sdk_tar_gz_bytes: bytes,
     abi_version: str,
-    sdk_version: str,
 ) -> tuple[bool, str]:
-    """Verify standalone `abi-manifest-<target>.json` and SDK `abi-manifest.json` target/schema."""
+    """Verify standalone host `abi-manifest-<target>.json` target and schema."""
     try:
         standalone = json.loads(standalone_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -342,27 +338,6 @@ def verify_target_abi_manifests(
         return False, f"abi-manifest-{target}.json missing non-empty revisions dict"
     if not isinstance(standalone.get("interface_table"), list) or not standalone["interface_table"]:
         return False, f"abi-manifest-{target}.json missing non-empty interface_table list"
-
-    sdk_label = f"hya-abi-v3-sdk-{sdk_version}-{target}.tar.gz"
-    try:
-        with tarfile.open(fileobj=io.BytesIO(sdk_tar_gz_bytes), mode="r:gz") as tf:
-            matches = [
-                m for m in tf.getmembers() if m.name in ("abi-manifest.json", "./abi-manifest.json") and m.isfile()
-            ]
-            if len(matches) != 1:
-                return False, f"{sdk_label}: expected single regular abi-manifest.json, found {len(matches)}"
-            extracted = tf.extractfile(matches[0])
-            if extracted is None:
-                return False, f"{sdk_label}: failed to extract abi-manifest.json"
-            sdk_manifest = json.loads(extracted.read().decode("utf-8"))
-    except (tarfile.TarError, OSError, EOFError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return False, f"{sdk_label}: failed to read abi-manifest.json: {exc}"
-    if not isinstance(sdk_manifest, dict):
-        return False, f"{sdk_label}: abi-manifest.json is not a JSON object"
-    if sdk_manifest.get("target") != target:
-        return False, f"{sdk_label}: abi-manifest.json target {sdk_manifest.get('target')!r} != {target!r}"
-    if isinstance(sdk_manifest.get("abi_major"), bool) or sdk_manifest.get("abi_major") != 3:
-        return False, f"{sdk_label}: abi-manifest.json abi_major {sdk_manifest.get('abi_major')!r} != 3"
     return True, "ok"
 
 
@@ -370,6 +345,13 @@ def release_checksum_names(version: str, abi_version: str) -> list[str]:
     names = ["./release-manifest.json"]
     for target in TARGETS:
         names.extend([f"./hya-{version}-{target}.tar.xz", f"./hya-abi-v3-kit-{abi_version}-{target}.tar.gz"])
+    return names
+
+
+def abi_checksum_names(abi_version: str) -> list[str]:
+    names: list[str] = []
+    for target in TARGETS:
+        names.extend([f"./hya-abi-v3-kit-{abi_version}-{target}.tar.gz", f"./abi-manifest-{target}.json"])
     return names
 
 
@@ -391,35 +373,41 @@ def validate_release_manifest(
             raise ValueError(f"release-manifest: archive metadata mismatch for {target}")
 
 
-def verify_dist_manifests(dist_dir: str, *, version: str, abi_version: str, sdk_version: str) -> None:
+def verify_dist_manifests(dist_dir: str, *, version: str, abi_version: str) -> None:
     """Check the merged update manifest and each standalone ABI manifest before signing or publishing."""
     sums, _ = parse_checksum_file(os.path.join(dist_dir, "SHA256SUMS"), release_checksum_names(version, abi_version))
+    abi_sums, _ = parse_checksum_file(
+        os.path.join(dist_dir, "ABI-SDK-SHA256SUMS"), abi_checksum_names(abi_version)
+    )
     manifest = pathlib.Path(dist_dir) / "release-manifest.json"
     if not manifest.is_file() or sha256_file(str(manifest)) != sums["./release-manifest.json"]:
         raise ValueError("missing or mismatched release-manifest.json")
     archives = {}
     for target in TARGETS:
         name = f"hya-{version}-{target}.tar.xz"
+        kit = f"hya-abi-v3-kit-{abi_version}-{target}.tar.gz"
+        if sums[f"./{kit}"] != abi_sums[f"./{kit}"]:
+            raise ValueError(f"kit digest mismatch between manifests for {target}")
+        for fname in (name, kit):
+            path = os.path.join(dist_dir, fname)
+            if not os.path.isfile(path) or sha256_file(path) != sums[f"./{fname}"]:
+                raise ValueError(f"missing or mismatched {path}")
         archives[target] = (sums[f"./{name}"], os.path.getsize(os.path.join(dist_dir, name)))
     validate_release_manifest(json.loads(manifest.read_bytes()), version, archives)
 
     for target in TARGETS:
-        manifest_path = os.path.join(dist_dir, f"abi-manifest-{target}.json")
-        sdk_path = os.path.join(dist_dir, f"hya-abi-v3-sdk-{sdk_version}-{target}.tar.gz")
+        manifest_name = f"abi-manifest-{target}.json"
+        manifest_path = os.path.join(dist_dir, manifest_name)
         if not os.path.isfile(manifest_path) or os.path.getsize(manifest_path) == 0:
             raise ValueError(f"missing or empty manifest {manifest_path}")
-        if not os.path.isfile(sdk_path) or os.path.getsize(sdk_path) == 0:
-            raise ValueError(f"missing or empty SDK archive {sdk_path}")
+        if sha256_file(manifest_path) != abi_sums[f"./{manifest_name}"]:
+            raise ValueError(f"manifest digest mismatch for {manifest_path}")
         with open(manifest_path, "rb") as fh:
             standalone_bytes = fh.read()
-        with open(sdk_path, "rb") as fh:
-            sdk_bytes = fh.read()
         ok, reason = verify_target_abi_manifests(
             target=target,
             standalone_bytes=standalone_bytes,
-            sdk_tar_gz_bytes=sdk_bytes,
             abi_version=abi_version,
-            sdk_version=sdk_version,
         )
         if not ok:
             raise ValueError(reason)
@@ -430,13 +418,12 @@ def assemble_dist_from_artifacts(
     dist_dir: str,
     version: str,
     abi_version: str,
-    sdk_version: str,
 ) -> None:
     shutil.rmtree(dist_dir, ignore_errors=True)
     os.makedirs(dist_dir, exist_ok=True)
     all_sha_lines: list[str] = []
     all_abi_lines: list[str] = []
-    data_files, _ = expected_asset_groups(version, abi_version, sdk_version)
+    data_files, _ = expected_asset_groups(version, abi_version)
     expected_dist_files = set(data_files)
     release_manifests: dict[str, dict[str, Any]] = {}
     expected_digests: dict[str, str] = {}
@@ -447,7 +434,6 @@ def assemble_dist_from_artifacts(
             raise ValueError(f"missing artifact directory {directory}")
         archive_name = f"hya-{version}-{target}.tar.xz"
         kit_name = f"hya-abi-v3-kit-{abi_version}-{target}.tar.gz"
-        sdk_name = f"hya-abi-v3-sdk-{sdk_version}-{target}.tar.gz"
         manifest_name = f"abi-manifest-{target}.json"
 
         sha_entries, sha_lines = parse_checksum_file(
@@ -456,7 +442,7 @@ def assemble_dist_from_artifacts(
         )
         abi_entries, abi_lines = parse_checksum_file(
             os.path.join(directory, f"ABI-SDK-SHA256SUMS-{target}"),
-            (f"./{sdk_name}", f"./{kit_name}", f"./{manifest_name}"),
+            (f"./{kit_name}", f"./{manifest_name}"),
         )
         if sha_entries[f"./{kit_name}"] != abi_entries[f"./{kit_name}"]:
             raise ValueError(f"kit digest mismatch between manifests for {target}")
@@ -464,7 +450,6 @@ def assemble_dist_from_artifacts(
         for fname, expected_hex in (
             (archive_name, sha_entries[f"./{archive_name}"]),
             (kit_name, sha_entries[f"./{kit_name}"]),
-            (sdk_name, abi_entries[f"./{sdk_name}"]),
             (manifest_name, abi_entries[f"./{manifest_name}"]),
         ):
             src_path = os.path.join(directory, fname)
@@ -507,7 +492,7 @@ def assemble_dist_from_artifacts(
     for fname, expected_hex in expected_digests.items():
         if sha256_file(os.path.join(dist_dir, fname)) != expected_hex:
             raise ValueError(f"dist/{fname} post-copy digest mismatch")
-    verify_dist_manifests(dist_dir, version=version, abi_version=abi_version, sdk_version=sdk_version)
+    verify_dist_manifests(dist_dir, version=version, abi_version=abi_version)
 
 
 # ---------------------------------------------------------------------------
@@ -893,7 +878,6 @@ def verify_existing_public_release(
     expected_sha: str,
     version: str,
     abi_version: str,
-    sdk_version: str,
     expected_owner_id: str | None = None,
     server_url: str = "https://github.com",
     ca_bundle_path: str | None = None,
@@ -921,7 +905,7 @@ def verify_existing_public_release(
     except (RuntimeError, urllib.error.URLError) as exc:
         return False, f"failed to verify live git tag: {exc}"
 
-    data_files, sig_pairs = expected_asset_groups(version, abi_version, sdk_version)
+    data_files, sig_pairs = expected_asset_groups(version, abi_version)
     sig_names = [s for s, _ in sig_pairs]
     expected_all = set(data_files) | set(sig_names)
     grouped = assets_by_name(release)
@@ -975,15 +959,11 @@ def verify_existing_public_release(
             return False, f"downloaded {name} sha256 {actual_hex} != release digest {asset_digests[name]}"
 
     expected_sha_entries = release_checksum_names(version, abi_version)
-    expected_abi_entries: list[str] = []
+    expected_abi_entries = abi_checksum_names(abi_version)
     archives = {}
     for t in TARGETS:
         archive = f"hya-{version}-{t}.tar.xz"
         archives[t] = (asset_digests[archive], asset_objs[archive]["size"])
-        kit = f"hya-abi-v3-kit-{abi_version}-{t}.tar.gz"
-        sdk = f"hya-abi-v3-sdk-{sdk_version}-{t}.tar.gz"
-        manifest = f"abi-manifest-{t}.json"
-        expected_abi_entries.extend([f"./{sdk}", f"./{kit}", f"./{manifest}"])
 
     try:
         validate_release_manifest(json.loads(downloaded["release-manifest.json"]), version, archives)
@@ -1034,9 +1014,7 @@ def verify_existing_public_release(
         ok, reason = verify_target_abi_manifests(
             target=t,
             standalone_bytes=downloaded[f"abi-manifest-{t}.json"],
-            sdk_tar_gz_bytes=downloaded[f"hya-abi-v3-sdk-{sdk_version}-{t}.tar.gz"],
             abi_version=abi_version,
-            sdk_version=sdk_version,
         )
         if not ok:
             return False, reason
@@ -1278,7 +1256,6 @@ def cmd_validate(_args: argparse.Namespace) -> int:
         "versions": (f"contents/versions.toml?ref={sha}", "text"),
         "root_cargo": (f"contents/Cargo.toml?ref={sha}", "text"),
         "backend_cargo": (f"contents/crates/hya-backend/Cargo.toml?ref={sha}", "text"),
-        "sdk_cargo": (f"contents/crates/hya-bundle-sdk/Cargo.toml?ref={sha}", "text"),
         "frontend": (f"contents/packages/hya-tui/frontend-version.ts?ref={sha}", "text"),
         "changelog": (f"contents/CHANGELOG.md?ref={sha}", "text"),
         "workflow": (f"contents/.github/workflows/release.yml?ref={sha}", "bytes"),
@@ -1293,7 +1270,6 @@ def cmd_validate(_args: argparse.Namespace) -> int:
                 raise SystemExit(str(exc))
 
     cargo_version = resolve_crate_version(results["root_cargo"], results["backend_cargo"])
-    sdk_version = resolve_crate_version(results["root_cargo"], results["sdk_cargo"])
     manifest_version = parse_toml_section_value(results["versions"], None, "version")
     abi_version = parse_toml_section_value(results["versions"], None, "abi_version")
     minimum_backend = parse_toml_section_value(results["versions"], None, "minimum_backend_version")
@@ -1310,8 +1286,6 @@ def cmd_validate(_args: argparse.Namespace) -> int:
         raise SystemExit(f"frontend-version.ts frontendVersion '{frontend_version}' != tag version '{version}'")
     if not abi_version:
         raise SystemExit("versions.toml abi_version is missing")
-    if not sdk_version:
-        raise SystemExit("crates/hya-bundle-sdk/Cargo.toml package version is missing")
     if not minimum_backend or frontend_minimum != minimum_backend:
         raise SystemExit(
             f"minimum_backend_version mismatch: versions.toml='{minimum_backend}' vs frontend='{frontend_minimum}'"
@@ -1335,11 +1309,10 @@ def cmd_validate(_args: argparse.Namespace) -> int:
     with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
         fh.write(f"VERSION={version}\n")
         fh.write(f"ABI_VERSION={abi_version}\n")
-        fh.write(f"SDK_VERSION={sdk_version}\n")
         fh.write(f"TAG_TREE_SHA={tag_tree_sha}\n")
         fh.write(f"TAG_WORKFLOW_SHA256={tag_workflow_sha256}\n")
         fh.write(f"TAG_SCRIPT_SHA256={tag_script_sha256}\n")
-    print(f"Validated {tag} (commit={sha[:12]}, tree={tag_tree_sha[:12]}, abi={abi_version}, sdk={sdk_version})")
+    print(f"Validated {tag} (commit={sha[:12]}, tree={tag_tree_sha[:12]}, abi={abi_version})")
     return 0
 
 
@@ -1420,7 +1393,6 @@ def classify_existing_release(
     expected_sha: str,
     version: str,
     abi_version: str,
-    sdk_version: str,
     server_url: str = "https://github.com",
     expected_owner_id: str | None = None,
     ca_bundle_path: str | None = None,
@@ -1439,7 +1411,6 @@ def classify_existing_release(
             expected_sha=expected_sha,
             version=version,
             abi_version=abi_version,
-            sdk_version=sdk_version,
             expected_owner_id=expected_owner_id,
             server_url=server_url,
             ca_bundle_path=ca_bundle_path,
@@ -1456,7 +1427,6 @@ def cmd_check_existing(args: argparse.Namespace) -> int:
     sha = os.environ["GITHUB_SHA"]
     version = os.environ["VERSION"]
     abi_version = os.environ["ABI_VERSION"]
-    sdk_version = os.environ["SDK_VERSION"]
     server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
 
     quoted_tag = urllib.parse.quote(tag, safe="")
@@ -1472,7 +1442,6 @@ def cmd_check_existing(args: argparse.Namespace) -> int:
         expected_sha=sha,
         version=version,
         abi_version=abi_version,
-        sdk_version=sdk_version,
         server_url=server_url,
     )
     if state == "NOT_FOUND":
@@ -1512,11 +1481,11 @@ def _write_github_output(pairs: dict[str, str]) -> None:
             fh.write(f"{k}={v}\n")
 
 
-def _resolve_donor_metadata(client: GitHubClient, github_sha: str) -> tuple[str, str, str, str, str, str]:
-    """Return `(version, abi_version, sdk_version, tag_tree_sha, tag_wf_sha256, tag_script_sha256)`."""
+def _resolve_donor_metadata(client: GitHubClient, github_sha: str) -> tuple[str, str, str, str, str]:
+    """Return `(version, abi_version, tag_tree_sha, tag_wf_sha256, tag_script_sha256)`."""
     env_vals = tuple(
         os.environ.get(k, "")
-        for k in ("VERSION", "ABI_VERSION", "SDK_VERSION", "TAG_TREE_SHA", "TAG_WORKFLOW_SHA256", "TAG_SCRIPT_SHA256")
+        for k in ("VERSION", "ABI_VERSION", "TAG_TREE_SHA", "TAG_WORKFLOW_SHA256", "TAG_SCRIPT_SHA256")
     )
     if all(env_vals):
         return env_vals  # type: ignore[return-value]
@@ -1531,7 +1500,6 @@ def _resolve_donor_metadata(client: GitHubClient, github_sha: str) -> tuple[str,
         "commit": (f"commits/{github_sha}", "json"),
         "versions": (f"contents/versions.toml?ref={github_sha}", "text"),
         "root_cargo": (f"contents/Cargo.toml?ref={github_sha}", "text"),
-        "sdk_cargo": (f"contents/crates/hya-bundle-sdk/Cargo.toml?ref={github_sha}", "text"),
         "workflow": (f"contents/.github/workflows/release.yml?ref={github_sha}", "bytes"),
     }
     res: dict[str, Any] = {}
@@ -1544,15 +1512,12 @@ def _resolve_donor_metadata(client: GitHubClient, github_sha: str) -> tuple[str,
                 raise SystemExit(str(exc))
 
     abi_version = parse_toml_section_value(res["versions"], None, "abi_version")
-    sdk_version = resolve_crate_version(res["root_cargo"], res["sdk_cargo"])
     if not abi_version:
         raise SystemExit("versions.toml abi_version is missing")
-    if not sdk_version:
-        raise SystemExit("crates/hya-bundle-sdk/Cargo.toml package version is missing")
     tag_tree_sha = res["commit"]["commit"]["tree"]["sha"]
     tag_wf_sha256 = hashlib.sha256(res["workflow"]).hexdigest()
     tag_script_sha256 = sha256_file(__file__)
-    return version, abi_version, sdk_version, tag_tree_sha, tag_wf_sha256, tag_script_sha256
+    return version, abi_version, tag_tree_sha, tag_wf_sha256, tag_script_sha256
 
 
 def cmd_donor_acquire(args: argparse.Namespace) -> int:
@@ -1562,7 +1527,6 @@ def cmd_donor_acquire(args: argparse.Namespace) -> int:
     (
         version,
         abi_version,
-        sdk_version,
         tag_tree_sha,
         tag_workflow_sha256,
         tag_script_sha256,
@@ -1625,7 +1589,7 @@ def cmd_donor_acquire(args: argparse.Namespace) -> int:
             if not ok:
                 raise ValueError(reason)
 
-            assemble_dist_from_artifacts("artifacts", "dist", version, abi_version, sdk_version)
+            assemble_dist_from_artifacts("artifacts", "dist", version, abi_version)
             with open(out_path, "w", encoding="utf-8") as fh:
                 json.dump({"run_id": run["id"], "event": run.get("event"), "head_sha": run.get("head_sha")}, fh)
             print(
@@ -1786,15 +1750,14 @@ def cmd_sign(args: argparse.Namespace) -> int:
     signing_config = args.signing_config
     version = os.environ["VERSION"]
     abi_version = os.environ["ABI_VERSION"]
-    sdk_version = os.environ["SDK_VERSION"]
     retry_sleep = float(os.environ.get("SIGN_RETRY_SLEEP_SECONDS", "15"))
 
     try:
-        verify_dist_manifests(dist_dir, version=version, abi_version=abi_version, sdk_version=sdk_version)
+        verify_dist_manifests(dist_dir, version=version, abi_version=abi_version)
     except ValueError as exc:
         raise SystemExit(f"Pre-sign manifest verification failed: {exc}")
 
-    _, sig_pairs = expected_asset_groups(version, abi_version, sdk_version)
+    _, sig_pairs = expected_asset_groups(version, abi_version)
     sign_targets = [os.path.join(dist_dir, name) for _, name in sig_pairs]
 
     def sign_one(archive_path: str) -> None:
@@ -1847,13 +1810,12 @@ def cmd_publish(args: argparse.Namespace) -> int:
     sha = os.environ["GITHUB_SHA"]
     version = os.environ["VERSION"]
     abi_version = os.environ["ABI_VERSION"]
-    sdk_version = os.environ["SDK_VERSION"]
     server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
     notes_path = args.notes_path or os.environ.get("RELEASE_NOTES_PATH", "RELEASE_NOTES.md")
     dist_dir = args.dist_dir or os.environ.get("DIST_DIR", "dist")
     retry_sleep = float(os.environ.get("UPLOAD_RETRY_SLEEP_SECONDS", "2"))
 
-    data_files, sig_pairs = expected_asset_groups(version, abi_version, sdk_version)
+    data_files, sig_pairs = expected_asset_groups(version, abi_version)
     sig_names = [s for s, _ in sig_pairs]
     all_files = [*data_files, *sig_names]
     owned_asset_names = set(all_files)
@@ -1866,7 +1828,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
         all_meta[name] = (os.path.getsize(path), f"sha256:{sha256_file(path)}")
 
     try:
-        verify_dist_manifests(dist_dir, version=version, abi_version=abi_version, sdk_version=sdk_version)
+        verify_dist_manifests(dist_dir, version=version, abi_version=abi_version)
     except ValueError as exc:
         raise SystemExit(f"Pre-publish manifest verification failed: {exc}")
 
@@ -1884,7 +1846,6 @@ def cmd_publish(args: argparse.Namespace) -> int:
         expected_sha=sha,
         version=version,
         abi_version=abi_version,
-        sdk_version=sdk_version,
         server_url=server_url,
     )
     if rel_state == "HEALTHY":
@@ -2036,7 +1997,6 @@ def cmd_publish(args: argparse.Namespace) -> int:
                     expected_sha=sha,
                     version=version,
                     abi_version=abi_version,
-                    sdk_version=sdk_version,
                     server_url=server_url,
                 )
                 if raced_state == "HEALTHY":
@@ -2304,12 +2264,6 @@ def cmd_abi_verify(args: argparse.Namespace) -> int:
     with open(args.out_manifest, "w", encoding="utf-8") as fh:
         json.dump(binary, fh, indent=2)
         fh.write("\n")
-    with tarfile.open(args.sdk_archive, "r:gz") as tf:
-        extracted = tf.extractfile("abi-manifest.json")
-        assert extracted is not None, "missing abi-manifest.json in SDK archive"
-        sdk_manifest = json.load(extracted)
-    assert sdk_manifest["abi_major"] == binary["abi_major"], sdk_manifest
-    assert sdk_manifest["target"] == args.target, sdk_manifest
     return 0
 
 
@@ -2385,10 +2339,9 @@ def cmd_fallback_prepare(args: argparse.Namespace) -> int:
         "changelog": f"contents/CHANGELOG.md?ref={sha}",
         "versions": f"contents/versions.toml?ref={sha}",
         "root_cargo": f"contents/Cargo.toml?ref={sha}",
-        "sdk_cargo": f"contents/crates/hya-bundle-sdk/Cargo.toml?ref={sha}",
     }
     res: dict[str, str] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(paths)) as pool:
         futs = {k: pool.submit(client.get, p, mode="text") for k, p in paths.items()}
         for k, fut in futs.items():
             try:
@@ -2397,24 +2350,20 @@ def cmd_fallback_prepare(args: argparse.Namespace) -> int:
                 raise SystemExit(str(exc))
 
     abi_version = parse_toml_section_value(res["versions"], None, "abi_version")
-    sdk_version = resolve_crate_version(res["root_cargo"], res["sdk_cargo"])
     if not abi_version:
         raise SystemExit("versions.toml abi_version is missing")
-    if not sdk_version:
-        raise SystemExit("crates/hya-bundle-sdk/Cargo.toml package version is missing")
 
     with open("RELEASE_NOTES.md", "w", encoding="utf-8") as fh:
         fh.write(render_release_notes(res["changelog"], version))
 
     try:
-        assemble_dist_from_artifacts("artifacts", "dist", version, abi_version, sdk_version)
+        assemble_dist_from_artifacts("artifacts", "dist", version, abi_version)
     except ValueError as exc:
         raise SystemExit(str(exc))
 
     with open(meta_env_path, "w", encoding="utf-8") as fh:
         fh.write(f"ABI_VERSION={abi_version}\n")
-        fh.write(f"SDK_VERSION={sdk_version}\n")
-    print(f"Verified fallback release assets (abi={abi_version}, sdk={sdk_version})")
+    print(f"Verified fallback release assets (abi={abi_version})")
     return 0
 
 
@@ -2455,7 +2404,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_abi.add_argument("out_manifest")
     p_abi.add_argument("version")
     p_abi.add_argument("target")
-    p_abi.add_argument("sdk_archive")
     p_abi.set_defaults(func=cmd_abi_verify)
 
     p_tar = sub.add_parser("deterministic-tar")

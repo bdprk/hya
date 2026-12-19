@@ -204,12 +204,14 @@ pub enum StoreHealth {
 /// A content-addressed file blob, as (hash, bytes).
 pub type FileBlob = (String, Vec<u8>);
 
-/// Session placement and latest archive state for initializing live indexes.
+/// Session placement and latest archive state, read without folding transcripts.
 pub struct SessionPlacement {
-    /// Whether the session has no parent.
-    pub is_root: bool,
+    /// The session's recorded parent, if any.
+    pub parent: Option<SessionId>,
     /// The session's recorded Project, if any.
     pub project: Option<ProjectId>,
+    /// The working directory recorded at creation.
+    pub workdir: String,
     /// Whether the session is archived.
     pub archived: bool,
     /// Sequence of the latest archive/unarchive event, or zero if none.

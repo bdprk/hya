@@ -24,6 +24,7 @@ struct State {
     owner: Option<OwnerRunId>,
     fail_recovery: bool,
     actions: Vec<Step>,
+    projection_reads: usize,
 }
 
 #[derive(Clone, Default)]
@@ -49,6 +50,33 @@ impl Journal {
             .collect();
         entries.sort_unstable_by_key(|r| std::cmp::Reverse((r.updated_millis, r.session)));
         entries
+    }
+
+    /// Placements folded from each session's committed envelopes.
+    pub fn placements(&self) -> HashMap<SessionId, SessionPlacement> {
+        let state = self.0.lock().unwrap();
+        state
+            .rows
+            .iter()
+            .filter_map(|(&session, events)| {
+                let s = Projection::from_events(events).session;
+                Some((
+                    session,
+                    SessionPlacement {
+                        parent: s.parent,
+                        project: s.project,
+                        archived: s.is_archived(),
+                        workdir: s.workdir?,
+                        archive_seq: EventSeq(0),
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Projections folded through [`ProjectionRead`] so far.
+    pub fn projection_reads(&self) -> usize {
+        self.0.lock().unwrap().projection_reads
     }
 
     pub fn reject_next(&self) {
@@ -134,6 +162,7 @@ impl ProjectionRead for Journal {
         Ok(self.0.lock().unwrap().rows.contains_key(&s))
     }
     async fn read_projection_shared(&self, s: SessionId) -> Result<Arc<Projection>> {
+        self.0.lock().unwrap().projection_reads += 1;
         Ok(Arc::new(Projection::from_events(&self.replay(s).await?)))
     }
 }

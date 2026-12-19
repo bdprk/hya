@@ -116,32 +116,73 @@ impl VersionControl for Git {
     }
 
     fn status(&self, w: &Path) -> Result<Status, ApiError> {
-        let branch = git_run(w, &["branch", "--show-current"])
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default();
-        let head = git_run(w, &["rev-parse", "HEAD"])
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default();
-        let items = if git_is_repo(w) {
-            git_status_items(w, &[".".into()])?
-        } else {
-            Vec::new()
+        // One scan reports branch, HEAD and changes; --no-ahead-behind skips the upstream walk.
+        let out = match git_run(
+            w,
+            &[
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "--no-ahead-behind",
+                "-uall",
+                "--no-renames",
+                "-z",
+                "--",
+                ".",
+            ],
+        ) {
+            Ok(out) => out,
+            Err(_) if !git_is_repo(w) => {
+                return Ok(Status {
+                    branch: String::new(),
+                    head: String::new(),
+                    files: Vec::new(),
+                });
+            }
+            Err(e) => return Err(e),
         };
-        let files = items
-            .into_iter()
-            .map(|(path, code)| {
-                let status = if code.contains('D') {
-                    Change::Deleted
-                } else if code.contains('A') || code == "??" {
-                    Change::Added
-                } else {
-                    Change::Modified
-                };
-                FileChange { path, status }
-            })
-            .collect();
+        let (mut branch, mut head, mut files) = (String::new(), String::new(), Vec::new());
+        for rec in out.split('\0') {
+            let (code, path) = if let Some(oid) = rec.strip_prefix("# branch.oid ") {
+                if oid != "(initial)" {
+                    head = oid.to_owned();
+                }
+                continue;
+            } else if let Some(name) = rec.strip_prefix("# branch.head ") {
+                if name != "(detached)" {
+                    branch = name.to_owned();
+                }
+                continue;
+            } else if let Some(path) = rec.strip_prefix("? ") {
+                ("??", path)
+            } else if let Some(rest) = rec.strip_prefix("1 ") {
+                // XY sub mH mI mW hH hI path
+                match rest.splitn(8, ' ').collect::<Vec<_>>()[..] {
+                    [xy, _, _, _, _, _, _, path] => (xy, path),
+                    _ => continue,
+                }
+            } else if let Some(rest) = rec.strip_prefix("u ") {
+                // XY sub m1 m2 m3 mW h1 h2 h3 path
+                match rest.splitn(10, ' ').collect::<Vec<_>>()[..] {
+                    [xy, _, _, _, _, _, _, _, _, path] => (xy, path),
+                    _ => continue,
+                }
+            } else {
+                continue;
+            };
+            let status = if code.contains('D') {
+                Change::Deleted
+            } else if code.contains('A') || code == "??" {
+                Change::Added
+            } else {
+                Change::Modified
+            };
+            files.push(FileChange {
+                path: path.to_owned(),
+                status,
+            });
+        }
+        files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         Ok(Status {
             branch,
             head,
@@ -217,5 +258,88 @@ impl VersionControl for Git {
                 "patch cannot be applied to the current working tree",
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(w: &Path, args: &[&str]) -> anyhow::Result<String> {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+            .arg(w)
+            .args(args)
+            .output()?;
+        anyhow::ensure!(out.status.success(), "git {args:?}: {out:?}");
+        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    }
+
+    fn status(w: &Path) -> anyhow::Result<Status> {
+        Git.status(w).map_err(|e| anyhow::anyhow!("{e:?}"))
+    }
+
+    fn summary(s: &Status) -> Vec<(&str, &str)> {
+        s.files
+            .iter()
+            .map(|f| {
+                let c = match f.status {
+                    Change::Added => "A",
+                    Change::Modified => "M",
+                    Change::Deleted => "D",
+                };
+                (f.path.as_str(), c)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn status_reports_branch_head_and_changes_from_one_scan() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let w = dir.path();
+        let none = status(w)?;
+        assert_eq!(
+            (none.branch.as_str(), none.head.as_str(), none.files.len()),
+            ("", "", 0)
+        );
+
+        git(w, &["init", "-q", "-b", "main"])?;
+        std::fs::write(w.join("a b.txt"), "x")?;
+        let unborn = status(w)?;
+        assert_eq!((unborn.branch.as_str(), unborn.head.as_str()), ("main", ""));
+        assert_eq!(summary(&unborn), [("a b.txt", "A")]);
+
+        std::fs::write(w.join("gone"), "x")?;
+        git(w, &["add", "."])?;
+        git(w, &["commit", "-qm", "init"])?;
+        let head = git(w, &["rev-parse", "HEAD"])?;
+        std::fs::write(w.join("a b.txt"), "y")?;
+        std::fs::remove_file(w.join("gone"))?;
+        std::fs::create_dir(w.join("d"))?;
+        std::fs::write(w.join("d/new"), "x")?;
+        std::fs::write(w.join("staged"), "x")?;
+        git(w, &["add", "staged"])?;
+        let s = status(w)?;
+        assert_eq!(
+            (s.branch.as_str(), s.head.as_str()),
+            ("main", head.as_str())
+        );
+        assert_eq!(
+            summary(&s),
+            [
+                ("a b.txt", "M"),
+                ("d/new", "A"),
+                ("gone", "D"),
+                ("staged", "A")
+            ]
+        );
+
+        git(w, &["checkout", "-q", "--detach"])?;
+        let detached = status(w)?;
+        assert_eq!(
+            (detached.branch.as_str(), detached.head.as_str()),
+            ("", head.as_str())
+        );
+        Ok(())
     }
 }

@@ -24,7 +24,9 @@ export async function runAdapter(options: RuntimeOptions): Promise<void> {
   const bundleRoot = options.bundleRuntime ? path.join(path.dirname(path.dirname(options.bundleRuntime)), "claude-plugin") : undefined
   let tr: Loaded | undefined
   const bad = (id: number, m: string): HandledRequest => ({ response: errorResponse(id, ERROR_CODES.INVALID_PARAMS, m), ok: false })
-  const runGroups = async (name: string, payload: unknown, tool?: string) => { for (const g of tr?.hookGroups[name] ?? []) if (tool === undefined || g.matches(tool)) for (const h of g.commands) await runClaudeHookCommand(h, payload, bundleRoot) }
+  // Like Claude Code, run every matching command at once.
+  const startGroups = (name: string, payload: unknown, tool?: string) => (tr?.hookGroups[name] ?? []).filter((g) => tool === undefined || g.matches(tool)).flatMap((g) => g.commands.map((h) => runClaudeHookCommand(h, payload, bundleRoot)))
+  const runGroups = async (name: string, payload: unknown, tool?: string) => { await Promise.all(startGroups(name, payload, tool)) }
   const obs = async (m: string, p: unknown) => { const w = m.slice(5) as "session.start" | "session.end"; if (tr && isHookParams(w, p)) await runGroups(w, claudeHookPayload(w, { session: p.session })) }
   await runStdio(options, async ({ id, method, params }: JsonRpcMessage): Promise<HandledRequest> => {
     if (id === undefined) { if (method === HOOK_METHODS.SessionStart || method === HOOK_METHODS.SessionEnd) await obs(method, params); return { response: "", ok: false } }
@@ -49,10 +51,9 @@ export async function runAdapter(options: RuntimeOptions): Promise<void> {
       if (!isHookParams("tool.execute.before", params)) return bad(id, "invalid tool.execute.before params")
       if (!tr) return bad(id, "adapter is not initialized")
       const tool = claudeToolName(params.tool)
-      for (const g of tr.hookGroups["tool.execute.before"] ?? []) if (g.matches(tool)) for (const h of g.commands) {
-        let out: string
-        try { out = (await runClaudeHookCommand(h, claudeHookPayload("tool.execute.before", { session: params.session, tool, input: params.input }), bundleRoot)).stdout } catch (e) { return { response: okResponse(id, { outcome: "veto", reason: `Claude guard failed: ${String(e)}` }), ok: true } }
-        const d = toolDecisionFromClaudeStdout(out); if (d?.outcome === "veto") return { response: okResponse(id, d), ok: true }
+      for (const run of await Promise.allSettled(startGroups("tool.execute.before", claudeHookPayload("tool.execute.before", { session: params.session, tool, input: params.input }), tool))) {
+        if (run.status === "rejected") return { response: okResponse(id, { outcome: "veto", reason: `Claude guard failed: ${String(run.reason)}` }), ok: true }
+        const d = toolDecisionFromClaudeStdout(run.value.stdout); if (d?.outcome === "veto") return { response: okResponse(id, d), ok: true }
       }
       return { response: okResponse(id, { outcome: "continue", input: params.input }), ok: true }
     }

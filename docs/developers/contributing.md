@@ -11,7 +11,7 @@ Welcome to the Hya codebase! This guide explains how Hya fits together, where ea
 Four core invariants hold the workspace together:
 
 1. **Event-sourced single source of truth** — Every durable change in a session (prompts, completed model parts, tool calls/results, token usage, permission outcomes, and bundle `Event::Extension` records) is appended through `hya_session::store::ports::EventWriter`. The default SQLite adapter persists it in `event_log`. Replay uses `Projection` in `crates/hya-domain/src/domain` plus registered bundle `ProjectionReducer`s. Live streaming tokens fly over memory with `seq = 0` for instant UI feedback, while finished blocks commit in atomic batches with `seq > 0`. **Never add a parallel mutable read model** in the backend or TUI that can drift from replay.
-2. **Three-primitive Kernel + modular `.hyabundle` extensions** — At the center of `crates/hya-engine/src/core_kernel` sits a tiny agent loop with only three context mutations (**Model append**, **Tool append**, and **Rewrite** auto-compaction at 80% context capacity) and a registry supplied at construction. By default the application installs the bare tools from `hya-builtins` (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, and `skill`). Everything else—hashline editing, LSP/formatters, web search, plan/goal/loop drivers, sleeping episodic subagents, channels, workflows, gentler compaction passes, and extra LLM provider codecs—ships as modular `.hyabundle` packages over [Native ABI v3](native-abi.md) while execution authority stays in the host planes.
+2. **Three-primitive Kernel + modular `.hyabundle` extensions** — At the center of `crates/hya-engine/src/core_kernel` sits a tiny agent loop with only three context mutations (**Model append**, **Tool append**, and **Rewrite** auto-compaction at 80% context capacity) and a registry supplied at construction. By default the application installs the bare tools from `hya-builtins` (`read`, `write`, `edit`, `bash`, `grep`, `todo`, `rewrite`, and `skill`). Everything else—LSP/formatters, web search, plan/goal/loop drivers, sleeping episodic subagents, channels, workflows, gentler compaction passes, and extra LLM provider codecs—ships as modular `.hyabundle` packages over [Native ABI v3](native-abi.md) while execution authority stays in the host planes.
 3. **Persistent single-writer daemon + single-port `hya.v2` & blind Relay** — One background `hya server` process owns `sessions.db` via `<db>.runtime-owner.lock` (advertising its local address in `<db>.server.json`) and has **no working directory of its own**. Every session attaches to a client-chosen **Project** (multi-root workspace with lazy catalog loading) or scratch folder, so one daemon can serve many repositories simultaneously. `crates/hya-server/src/server` serves `/v2` HTTP/JSON+SSE+WebSocket and `V2Grpc` on a single port ([`hya.v2` Protocol](protocol-and-sdk.md)), while `crates/hya-relay-net/src/relay_net` tunnels remote connections end-to-end with `Noise_NKpsk0` through a stateless, zero-key `hya proxy`.
 4. **Single interactive frontend (`packages/hya-tui`)** — Rendering never happens in Rust. `packages/hya-tui` (TypeScript + OpenTUI on Bun) is the sole interactive UI, reading the server projection over `hya.v2` and hosting confined `@hya/tui-sdk` v2 bundle panes (`packages/hya-tui-sdk`). To run in a browser, `packages/hya-tui-web` stays completely generic—spawning the exact same TUI on a real OS PTY and streaming frames to `xterm.js` over WebSocket.
 
@@ -352,12 +352,46 @@ To preview the documentation site locally with hot reload, run `cd docs/site && 
 
 ---
 
+## SDK releases
+
+Hya SDK has one release number, independent of the host and of bundle versions.
+Change `crates/hya-bundle-sdk/Cargo.toml`, mirror it in `crates/hya-bus/Cargo.toml`,
+refresh `Cargo.lock`, and prepend one `# X.Y.Z (patch|minor|major)` section to
+`sdk/CHANGELOG.md` for every SDK change. Include the impact, migration steps and
+replacement for deprecated APIs. Never rewrite previous entries. Rebase before
+merging if another SDK change landed first.
+
+- **Patch**: fixes only, with no interface or observable behavior change.
+- **Minor**: add features or mark APIs deprecated without removing them. An
+  existing signature may gain optional parameters only if every previous call
+  still works unchanged and omitting them preserves behavior. For example,
+  `read(path)` may become `read(path, encoding?)` if the default stays the same.
+  Test both the old and new calls. Adding a Rust `Option<T>` argument still
+  requires callers to pass it; keep the original entry point instead.
+- **Major**: everything else, including removals or changed behavior. The highest
+  applicable level wins. The independent ABI v3 compatibility rules still apply.
+
+Run `python3 .github/scripts/sdk_release.py --base origin/main`. CI checks the
+version step, history, SDK inputs and shared dependencies. For same-major changes
+it also checks Rust and TUI public declarations. The `sdk-compatibility` job is
+required even for the first major. After `cargo fetch --locked`, run
+`bash .github/scripts/check-sdk-components.sh` to exercise the archived client
+against its HTTP/SSE fixtures and type-check and import the packaged TUI SDK.
+Reviewers must verify behavior
+with regression tests; a source comparison alone cannot establish equivalence.
+
+Only tag a green main commit `sdk-vX.Y.Z`. The SDK jobs in the release workflow
+publish target-specific Native and tools archives plus portable TUI and Rust
+client archives. Each archive, the release manifest and the checksum list get a
+Sigstore proof. The tag never promotes host `latest`; never reuse an SDK tag.
+See [Native SDK installation](native-abi.md#1-get-hya-bundle-sdk).
+
 ## Releasing
 
-**Do not bump versions or edit `CHANGELOG.md` in regular PRs**—`.github/scripts/check_repo_text.py` rejects version/changelog edits unless a maintainer labels the PR `release`.
+**Do not bump host versions or edit root `CHANGELOG.md` in regular PRs**—`.github/scripts/check_repo_text.py` rejects host version/changelog edits unless a maintainer labels the PR `release`.
 
 When preparing a requested release:
 
-1. **Align unified host versions:** Root `versions.toml` is the single source of truth for `version`, `minimum_backend_version`, and `abi_version`. Mirror `version` across `Cargo.toml`, `crates/hya-backend/Cargo.toml`, `packages/hya-tui/frontend-version.ts` (`frontendVersion`), `README.md`, and the top `# <version>` heading of `CHANGELOG.md` (no `v` prefix; archive the previous `CHANGELOG.md` to `docs/changes/CHANGELOG_<old>.md`). All other internal crates keep placeholder `0.0.0`, while `@hya/tui-sdk` (`packages/hya-tui-sdk/package.json`) and bundles in `chrono-foundry/hya-bundles` version independently.
+1. **Align unified host versions:** Root `versions.toml` is the single source of truth for `version`, `minimum_backend_version`, and `abi_version`. Mirror `version` across `Cargo.toml`, `crates/hya-backend/Cargo.toml`, `packages/hya-tui/frontend-version.ts` (`frontendVersion`), `README.md`, and the top `# <version>` heading of `CHANGELOG.md` (no `v` prefix; archive the previous `CHANGELOG.md` to `docs/changes/CHANGELOG_<old>.md`). Do not bump the SDK, the TUI compatibility level or bundle versions for a host release.
 2. **Verify metadata & installer:** Run `cargo test -p xtask -p hya-backend --features xtask/codegen` and `bash tests/hya_install_script.sh`.
-3. **Tag `main` with `vX.Y.Z`:** Push the release commit to `main` first and wait until its `ci-gate` check is green, then push an annotated `v<version>` tag (e.g. `v0.59.0` for stable or `v0.59.0-rc.1` for pre-release; bare versions without `v` or split prefixes are rejected). Same-repo `release`-labelled PRs and unreleased `main` commits automatically pre-stage the verified platform archives, ABI v3 SDKs, and conformance kits; `.github/workflows/release.yml` fails unless the tagged commit is on `main` with a successful `ci-gate` (rerun the workflow once CI is green), then restores those pre-staged artifacts (or falls back to building them on a miss), signs `SHA256SUMS` and the ABI v3 SDK/kit archives with keyless Sigstore Rekor v2 bundles, and publishes the platform archives, `ABI-SDK-SHA256SUMS`, and Sigstore bundles automatically. Never manually publish releases or drafts in the GitHub UI—always push the `v<version>` tag so `release.yml` serializes signing and `latest` promotion under `OfficialPolicy`. If retracting a bad release tag, always run `gh release delete <tag> --cleanup-tag --yes` so no orphaned draft release remains.
+3. **Tag `main` with `vX.Y.Z`:** Push the release commit to `main` first and wait until its `ci-gate` check is green, then push an annotated `v<version>` tag (e.g. `v0.59.0` for stable or `v0.59.0-rc.1` for pre-release; bare versions without `v` or split prefixes are rejected). Same-repo `release`-labelled PRs and unreleased `main` commits automatically pre-stage the verified platform archives and ABI v3 conformance kits; `.github/workflows/release.yml` fails unless the tagged commit is on `main` with a successful `ci-gate` (rerun the workflow once CI is green), then restores those pre-staged artifacts (or falls back to building them on a miss), signs `SHA256SUMS`, the release manifest and ABI v3 kit archives with keyless Sigstore Rekor v2 bundles, and publishes the platform archives, `ABI-SDK-SHA256SUMS`, and Sigstore bundles automatically. Never manually publish releases or drafts in the GitHub UI—always push the `v<version>` tag so `release.yml` serializes signing and `latest` promotion under `OfficialPolicy`. If retracting a bad release tag, always run `gh release delete <tag> --cleanup-tag --yes` so no orphaned draft release remains.

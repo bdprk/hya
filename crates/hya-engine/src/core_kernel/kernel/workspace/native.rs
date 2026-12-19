@@ -6,7 +6,7 @@ use hya_domain::domain::event::FileStamp;
 use {
     super::{
         Registry,
-        tracking::{MAX_ENTRIES, ScanDeadline, allowed, lock, opt, remap},
+        tracking::{MAX_ENTRIES, ScanDeadline, allowed, lock, readable, remap},
     },
     crate::core_kernel::kernel::file_stamp,
     hya_domain::domain::SessionId,
@@ -19,8 +19,11 @@ use {
 };
 #[cfg(target_os = "linux")]
 use {
-    super::{linux::HUB, tracking::RETRY_AFTER},
-    std::time::Instant,
+    super::{
+        linux::HUB,
+        tracking::{backing_off, record_failure},
+    },
+    std::{collections::HashMap, time::Instant},
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -107,27 +110,30 @@ pub(super) fn changes(
             return Ok(None);
         };
         let mut h = lock(hl);
-        if h.failed.get(root).is_some_and(|&t| t > Instant::now()) {
+        if backing_off(&h.failed, root) {
             return Ok(None);
         }
-        let watched = h.dirs.contains_key(root);
-        if !watched {
-            if h.watch_tree(root, root, &ex).is_err() {
-                h.failed
-                    .insert(root.to_owned(), Instant::now() + RETRY_AFTER);
+        if !(h.roots.contains_key(root) && h.dirs.contains_key(root)) {
+            if h.watch_tree(root, root, &ex, &ScanDeadline::start())
+                .is_err()
+            {
+                record_failure(&mut h.failed, root);
                 return Ok(None);
             }
-            h.roots.insert(root.to_owned(), ex.clone());
+            h.failed.remove(root);
+            h.register(root, ex.clone());
         }
         let rev = h.fence()?;
+        // A subtree the fence could not watch again drops the whole root.
+        let Some(w) = h.roots.get(root) else {
+            return Ok(None);
+        };
         let mut rm = lock(readers);
         let r = rm.sessions.entry((root.to_owned(), session)).or_default();
         r.last = Instant::now();
-        let d = r.cut.filter(|&v| watched && v >= h.floor).map(|v| {
-            let it = h.log.iter().rev().take_while(|(_, r)| **r > v);
-            it.filter(|(p, _)| p.starts_with(root))
-                .map(|(p, r)| (p.clone(), *r))
-                .collect::<BTreeMap<_, _>>()
+        let d = r.cut.filter(|&v| v >= w.floor).map(|v| {
+            let it = w.log.iter().rev().take_while(|(_, r)| **r > v);
+            it.map(|(p, r)| (p.clone(), *r)).collect::<BTreeMap<_, _>>()
         });
         (rev, d, r.own.clone())
     };
@@ -184,7 +190,7 @@ pub(super) fn changes(
                 continue;
             };
             if m.is_dir() {
-                let rd = match opt(fs::read_dir(&p)) {
+                let rd = match readable(fs::read_dir(&p)) {
                     Ok(Some(rd)) => rd,
                     Ok(None) => continue,
                     Err(_) => return Ok(None),
@@ -231,11 +237,22 @@ pub(super) fn changes(
     }
     #[cfg(target_os = "macos")]
     let polled = poll.iter().filter_map(|name| known.get_key_value(name));
+    // The watch covers a known file only when its directory resolves to
+    // itself and the file is not a link. Resolve each directory once.
     #[cfg(target_os = "linux")]
-    let polled = known.iter().filter(|(name, _)| {
-        let p = Path::new(name);
-        !allowed(root, p, &ex) || p.canonicalize().is_ok_and(|c| c != p)
-    });
+    let polled = {
+        let mut alias = HashMap::<&Path, bool>::new();
+        known.iter().filter(move |&(name, _)| {
+            let p = Path::new(name);
+            !allowed(root, p, &ex)
+                || p.parent().is_some_and(|d| {
+                    *alias
+                        .entry(d)
+                        .or_insert_with(|| d.canonicalize().is_ok_and(|c| c != d))
+                })
+                || p.is_symlink()
+        })
+    };
     for (name, before) in polled {
         if let Some(after) = file_stamp::stamp_sync(Path::new(name))
             && after != *before

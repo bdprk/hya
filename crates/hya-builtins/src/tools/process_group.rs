@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 const POLL: Duration = Duration::from_millis(15);
+const MAX_BACKGROUND_POLL: Duration = Duration::from_secs(1);
 #[cfg(test)]
 use crate::tool::execution::with_shell_job_context;
 pub enum GroupOutcome {
@@ -348,8 +349,11 @@ impl BudgetGroup {
                         #[cfg(target_os = "macos")]
                         Leader::Native => return Err(io::Error::other("native foreground shell in background job")),
                     };
+                    // Members can outlive the shell for hours, and each check scans /proc.
+                    let mut poll = POLL;
                     while signal_group(pgid, 0)? && tokio::task::spawn_blocking(move || group_live(pgid)).await.map_err(io::Error::other)? {
-                        tokio::time::sleep(POLL).await;
+                        tokio::time::sleep(poll).await;
+                        poll = (poll * 2).min(MAX_BACKGROUND_POLL);
                     }
                     Ok::<_, io::Error>(s)
                 } => Ok(s),
@@ -806,6 +810,28 @@ exit 17"#;
             "50 foreground calls: p50 {:?}, p95 {:?}",
             samples[24], samples[47]
         );
+    }
+
+    #[tokio::test]
+    async fn background_job_ends_when_its_last_group_member_exits() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 0.5 &"]).process_group(0);
+        let started = Instant::now();
+        let (pgid, done) = BudgetGroup::spawn_background(
+            cmd,
+            None,
+            CancellationToken::new(),
+            Some(Duration::from_secs(30)),
+            true,
+        )
+        .unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(10), done)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(end, (Some(0), JobEndReason::Exited)));
+        assert!(started.elapsed() >= Duration::from_millis(500));
+        assert!(!group_live(pgid));
     }
 
     #[tokio::test]

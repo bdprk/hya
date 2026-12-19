@@ -46,7 +46,7 @@ curl -fsSL https://get.hyagent.ai/install.sh | sh -s -- --bare
 
 | Profile | What gets installed |
 | --- | --- |
-| `default` | 21 official first-party bundles; every first-party bundle except the optional `hya/hashline` (recommended) |
+| `default` | 21 official first-party bundles (recommended); `hya/hashline` is temporarily deprecated and disabled |
 | `minimal` | Core coding extras, TUI presets, and Anthropic/OpenAI/Gemini/Grok providers |
 | `--bare` | Core `hya` runtime only, with zero external bundles |
 

@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v[0-9]*.[0-9]*.[0-9]*"
+      - "sdk-v[0-9]*.[0-9]*.[0-9]*"
     # Main pre-builds unreleased commits once version and changelog metadata
     # align, and warms the per-target dependency cache when Rust build inputs
     # change after the current version is already tagged.
@@ -32,7 +33,7 @@ env:
 jobs:
   fast-release:
     name: publish GitHub release
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     concurrency:
       group: release-publish
       cancel-in-progress: false
@@ -199,6 +200,7 @@ jobs:
     needs: [fast-release]
     if: >-
       always() && !cancelled() && github.ref_type == 'tag' &&
+      startsWith(github.ref_name, 'v') &&
       needs.fast-release.result == 'success' &&
       needs.fast-release.outputs.published == 'false' &&
       needs.fast-release.outputs.active_donor == 'true'
@@ -268,6 +270,7 @@ jobs:
     needs: [fast-release, await-donor, plan]
     if: >-
       always() && !cancelled() &&
+      (github.ref_type != 'tag' || startsWith(github.ref_name, 'v')) &&
       ((github.ref_type != 'tag' && needs.plan.result == 'success' &&
         (needs.plan.outputs.mode == 'prebuild' || needs.plan.outputs.mode == 'warm-cache')) ||
        (github.ref_type == 'tag' && needs.fast-release.result == 'success' &&
@@ -425,15 +428,13 @@ jobs:
             --runner "target/$TARGET/release/hya-abi-v3-conformance" \
             --rust-fixture "target/$TARGET/release/examples/libconformance_v3.$suffix" &
           kit_pid=$!
-          "$xtask" package-abi-v3-sdk --out dist &
-          sdk_pid=$!
           "$xtask" stage-release \
             --target "$TARGET" \
             --bin-dir "target/$TARGET/release" \
             --package-root "dist/$package_dir" &
           stage_pid=$!
           pkg_failed=0
-          for pid in "$kit_pid" "$sdk_pid" "$stage_pid"; do
+          for pid in "$kit_pid" "$stage_pid"; do
             if ! wait "$pid"; then
               pkg_failed=1
             fi
@@ -459,7 +460,7 @@ jobs:
           scratch="$(mktemp -d)"; trap 'rm -rf "$scratch"' EXIT
           "dist/$package_dir/bin/hya" abi info --json > "$scratch/abi-info.json"
           python3 .github/scripts/release_ci.py abi-verify \
-            "$scratch/abi-info.json" "dist/abi-manifest-$TARGET.json" "$VERSION" "$TARGET" dist/hya-abi-v3-sdk-*.tar.gz
+            "$scratch/abi-info.json" "dist/abi-manifest-$TARGET.json" "$VERSION" "$TARGET"
 
           hya_bin="$PWD/dist/$package_dir/bin/hya"
           mkdir -p "$scratch/conformance"
@@ -484,7 +485,7 @@ jobs:
               | xz -6 -T0 --block-size=4M > "dist/$archive"
           fi
           (cd dist && shasum -a 256 "./$archive" ./hya-abi-v3-kit-*.tar.gz > "SHA256SUMS-$TARGET")
-          (cd dist && shasum -a 256 ./hya-abi-v3-sdk-*.tar.gz ./hya-abi-v3-kit-*.tar.gz "./abi-manifest-$TARGET.json" > "ABI-SDK-SHA256SUMS-$TARGET")
+          (cd dist && shasum -a 256 ./hya-abi-v3-kit-*.tar.gz "./abi-manifest-$TARGET.json" > "ABI-SDK-SHA256SUMS-$TARGET")
           (cd dist && shasum -a 256 -c "SHA256SUMS-$TARGET" "ABI-SDK-SHA256SUMS-$TARGET")
           python3 -c 'import hashlib, json, os, sys; src, dst, target, ap, an = sys.argv[1:6]; doc = json.load(open(src, encoding="utf-8")); h = hashlib.sha256(open(ap, "rb").read()).hexdigest(); doc.setdefault("targets", {})[target] = {"archive": an, "sha256": h, "size_bytes": os.path.getsize(ap)}; open(dst, "w", encoding="utf-8").write(json.dumps(doc, indent=2) + "\n")' \
             "dist/$package_dir/release-manifest.json" "dist/release-manifest-$TARGET.json" "$TARGET" "dist/$archive" "$archive"
@@ -511,6 +512,7 @@ jobs:
     needs: [fast-release, await-donor, build]
     if: >-
       always() && !cancelled() && github.ref_type == 'tag' &&
+      startsWith(github.ref_name, 'v') &&
       needs.fast-release.result == 'success' &&
       needs.fast-release.outputs.published == 'false' &&
       ((needs.await-donor.result == 'success' && needs.await-donor.outputs.donor_ready == 'true') ||
@@ -603,3 +605,110 @@ jobs:
 
           python3 "$RUNNER_TEMP/release_ci.py" sign --signing-config "$RUNNER_TEMP/signing-config.json"
           python3 "$RUNNER_TEMP/release_ci.py" publish
+
+  sdk-build:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-v')
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-26
+    runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: ./.github/actions/setup-bun
+      - name: Build standalone SDK and bundle packaging tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(rustc -vV | awk '/^host: /{print $2}')" = "$TARGET"
+          version="${GITHUB_REF_NAME#sdk-v}"
+          export COPYFILE_DISABLE=1
+          mkdir dist tools
+          cargo fetch --locked --target "$TARGET"
+          cargo build --locked -p xtask -p hya-bus
+          # Downstream Native E2E runs the packaged host under production deadlines.
+          cargo build --release --locked -p hya-backend --bin hya
+          target/debug/xtask package-abi-v3-sdk --out dist
+          archive="dist/hya-abi-v3-sdk-$version-$TARGET.tar.gz"
+          work=$(mktemp -d)
+          tar -xzf "$archive" -C "$work"
+          cp "$work/Cargo.lock.abi" "$work/Cargo.lock"
+          cargo build --locked --manifest-path "$work/Cargo.toml" -p hya-bundle-sdk --example native_v3
+          cargo check --locked --manifest-path "$work/Cargo.toml" -p hya-bus
+          suffix=so
+          if [[ "$TARGET" == *-apple-darwin ]]; then suffix=dylib; fi
+          HOME="$work" HYA_DISABLE_MODELS_FETCH=1 HYA_DISABLE_LOCAL_DISCOVERY=1 \
+            target/release/hya bundle verify --conformance "$work/target/debug/examples/libnative_v3.$suffix"
+          cp target/debug/xtask target/release/hya tools/
+          binaries=(hya xtask)
+          if [[ "$TARGET" == x86_64-unknown-linux-gnu ]]; then
+            python3 scripts/package-sdk-components.py --out dist
+            bash .github/scripts/check-sdk-components.sh dist
+          fi
+          if [[ "$TARGET" == x86_64-unknown-linux-gnu || "$TARGET" == aarch64-apple-darwin ]]; then
+            cargo build --locked -p hya-app --example test_v3_host_peer
+            cargo test --locked -p hya-app --lib --no-run --message-format=json > "$work/messages"
+            cp "$(jq -ers '[.[] | select(.target.name == "hya_app" and .executable != null) | .executable] | select(length == 1) | .[0]' "$work/messages")" tools/hya-app-tests
+            mkdir tools/examples
+            cp "target/debug/examples/libtest_v3_host_peer.$suffix" tools/examples/
+            binaries+=(hya-app-tests examples)
+          fi
+          tar -czf "dist/hya-sdk-tools-$version-$TARGET.tar.gz" -C tools "${binaries[@]}"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: sdk-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  sdk-publish:
+    needs: sdk-build
+    runs-on: ubuntu-latest
+    environment: release
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: sdk-*
+          merge-multiple: true
+          path: dist
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+      - name: Check main CI, sign SDK assets, and publish without changing host latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/sdk_release.py --tag "$GITHUB_REF_NAME" --check-publish --dist dist --notes "$RUNNER_TEMP/notes"
+          config="$RUNNER_TEMP/signing-config.json"
+          cosign signing-config create --with-default-rekor-v2 --out "$config"
+          for file in dist/*; do
+            cosign sign-blob --yes --signing-config "$config" --bundle "$file.sigstore.json" "$file"
+            cosign verify-blob --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com --bundle "$file.sigstore.json" "$file"
+          done
+          python3 .github/scripts/sdk_release.py --tag "$GITHUB_REF_NAME" --check-publish
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest=false --title "Hya SDK ${GITHUB_REF_NAME#sdk-v}" \
+            --notes-file "$RUNNER_TEMP/notes" dist/*

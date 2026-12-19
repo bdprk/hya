@@ -108,6 +108,12 @@ impl SessionLineage for SessionStore {
     async fn list_child_sessions(&self, parent: SessionId) -> Result<Vec<SessionId>, StoreError> {
         SessionStore::list_child_sessions(self, parent).await
     }
+    async fn list_descendant_sessions(
+        &self,
+        root: SessionId,
+    ) -> Result<Vec<(SessionId, SessionId)>, StoreError> {
+        SessionStore::list_descendant_sessions(self, root).await
+    }
 }
 
 #[async_trait]
@@ -337,8 +343,13 @@ impl EffortPreferences for SessionStore {
 
 #[async_trait]
 impl HostIndex for SessionStore {
-    async fn list_sessions(&self) -> Result<Vec<SessionInfo>, StoreError> {
-        SessionStore::list_sessions(self).await
+    async fn unarchived_workdirs(&self) -> Result<Vec<String>, StoreError> {
+        Ok(SessionStore::session_placements(self)
+            .await?
+            .into_values()
+            .filter(|p| !p.archived)
+            .map(|p| p.workdir)
+            .collect())
     }
     async fn find_sessions_with_extension_event(
         &self,

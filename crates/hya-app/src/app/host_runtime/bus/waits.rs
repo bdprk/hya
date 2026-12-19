@@ -95,4 +95,20 @@ mod tests {
         assert!(lock(&graph.0).is_empty());
         Ok(())
     }
+
+    #[test]
+    fn waits_reject_opposite_direction_between_same_instances() -> Result<(), Error> {
+        let graph = Waits::default();
+        let forward = graph.enter(1, 2)?;
+        // Sessions are not part of the key; opposite directions on the same
+        // physical instances conservatively close a cycle and stay rejected.
+        assert!(graph.enter(2, 1).is_err());
+        assert!(graph.enter(2, 1).is_err());
+        drop(forward);
+        let reverse = graph.enter(2, 1)?;
+        assert!(graph.enter(1, 2).is_err());
+        drop(reverse);
+        assert!(lock(&graph.0).is_empty());
+        Ok(())
+    }
 }

@@ -350,19 +350,17 @@ impl SessionRuns<'_> {
     pub async fn collect_session_tree(&self, root: SessionId) -> Vec<SessionId> {
         self.descendants(vec![root], HashSet::from([root])).await
     }
-    // Handoff visits descendants breadth first, skipping unreadable branches.
-    // Deletion must instead propagate every read error before cancelling anything.
+    // Handoff skips unreadable trees. Deletion must instead propagate every
+    // read error before cancelling anything.
     async fn descendants(
         &self,
         mut sessions: Vec<SessionId>,
         mut seen: HashSet<SessionId>,
     ) -> Vec<SessionId> {
-        let mut idx = 0;
-        while let Some(&parent) = sessions.get(idx) {
-            if let Ok(children) = self.engine.list_child_sessions(parent).await {
-                sessions.extend(children.into_iter().filter(|s| seen.insert(*s)));
+        for root in sessions.clone() {
+            if let Ok(tree) = self.engine.list_descendant_sessions(root).await {
+                sessions.extend(tree.into_iter().map(|(s, _)| s).filter(|s| seen.insert(*s)));
             }
-            idx += 1;
         }
         sessions
     }

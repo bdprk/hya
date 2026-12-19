@@ -24,7 +24,6 @@ const DEFAULT: &[&str] = &[
     "hya/provider-google",
     "hya/provider-openai",
     "hya/provider-grok",
-    "hya/hashline",
     "hya/coding-extras",
     "hya/workspace-files",
     "hya/multi-agent",
@@ -50,7 +49,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
     let out = Path::new(out);
     for (name, desc, bundles) in [
         ("default", "All first-party bundles", DEFAULT),
-        ("minimal", "Lightweight coding setup", &DEFAULT[..11]),
+        ("minimal", "Lightweight coding setup", &DEFAULT[..10]),
         ("providers", "Model providers", &DEFAULT[4..8]),
         (
             "tui",
@@ -86,11 +85,12 @@ mod tests {
             run(vec!["--out".into(), dir.display().to_string()])?;
         }
         let first_party: BTreeSet<_> = DEFAULT.iter().copied().collect();
-        assert_eq!(first_party.len(), 21);
+        assert_eq!(first_party.len(), 20);
+        assert!(!first_party.contains("hya/hashline"));
         assert_eq!(fs::read_dir(&first)?.count(), 4);
         for (name, count) in [
-            ("default", 21),
-            ("minimal", 11),
+            ("default", 20),
+            ("minimal", 10),
             ("providers", 4),
             ("tui", 4),
         ] {

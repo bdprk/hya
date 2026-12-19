@@ -177,7 +177,7 @@ async fn forged_fast_cache_and_sql_tampering_demote_and_invalidate()
             let summary = &summaries[id];
             assert_eq!(summary.trust_tier, TrustTier::Local);
             assert!(!summary.requires_official_replacement);
-            let entries = reg.verified_cli_entries().await?;
+            let entries = reg.cli_entries().await?;
             assert_eq!(entries[0].cli[0].name, "authentic-cli");
             assert_eq!(entries[0].overrides, None);
             for bundle in [&catalogs[0].bundles()[0], &summary.bundle] {
@@ -305,10 +305,7 @@ async fn verification_of_an_older_snapshot_cannot_backfill_after_update()
         reader.installed_summaries().await?.1[id].bundle.cli()[0].name,
         "new-cli"
     );
-    assert_eq!(
-        reader.verified_cli_entries().await?[0].cli[0].name,
-        "new-cli"
-    );
+    assert_eq!(reader.cli_entries().await?[0].cli[0].name, "new-cli");
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM bundle_fast_cache")
         .fetch_one(&reader.pool)
         .await?;
@@ -729,10 +726,7 @@ async fn registry_disabled_native_extract_and_descriptors() -> Result<(), Box<dy
             .binary_base64
             .is_none()
     );
-    assert_eq!(
-        reg.verified_cli_entries().await?[0].cli[0].name,
-        "demo-fast"
-    );
+    assert_eq!(reg.cli_entries().await?[0].cli[0].name, "demo-fast");
 
     // A missing native library is recovered from the installed prepared bytes.
     std::fs::remove_file(&extracted)?;

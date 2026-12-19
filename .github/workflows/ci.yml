@@ -74,6 +74,8 @@ jobs:
       tui: ${{ steps.filter.outputs.tui }}
       docs: ${{ steps.filter.outputs.docs }}
       abi_v3: ${{ steps.filter.outputs.abi_v3 }}
+      sdk_change: ${{ steps.sdk.outputs.kind }}
+      sdk_base: ${{ steps.sdk.outputs.base }}
       rust_hash: ${{ steps.filter.outputs.rust_hash }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -86,6 +88,15 @@ jobs:
         run: node --test relay/cloudflare/test/*.test.mjs
       - name: test path classifier
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+      - name: SDK identity and changelog
+        id: sdk
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'origin/main' }}
+        run: |
+          set -euo pipefail
+          if [[ "$BASE" == origin/main ]]; then BASE=$(git merge-base origin/main HEAD); fi
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+          python3 .github/scripts/sdk_release.py --base "$BASE"
       - name: Repository text (doc paths, pinned actions, package rings, PR commits, release label)
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -268,7 +279,7 @@ jobs:
             --workspace --exclude hya-e2e \
             --features xtask/codegen -- sdk_example_uses_real_tool_conduit --ignored
       - name: Install and invoke a pinned bundle from the standalone SDK
-        if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' && needs.changes.outputs.abi_v3 == 'true' }}
+        if: ${{ !cancelled() && steps.build-workspace.outcome == 'success' && (needs.changes.outputs.abi_v3 == 'true' || needs.changes.outputs.sdk_change != 'unchanged') }}
         shell: bash
         env:
           CARGO_NET_OFFLINE: "true"
@@ -276,6 +287,12 @@ jobs:
           set -euo pipefail
           sdk=$(mktemp -d)
           "$RUNNER_TEMP/ci-bins/xtask" package-abi-v3-sdk --out "$sdk"
+          mkdir "$sdk/native"
+          tar -xzf "$sdk"/hya-abi-v3-sdk-*.tar.gz -C "$sdk/native"
+          cp "$sdk/native/Cargo.lock.abi" "$sdk/native/Cargo.lock"
+          cargo build --locked --manifest-path "$sdk/native/Cargo.toml" -p hya-bundle-sdk --example native_v3
+          HOME="$sdk" HYA_DISABLE_MODELS_FETCH=1 HYA_DISABLE_LOCAL_DISCOVERY=1 \
+            "$RUNNER_TEMP/ci-bins/hya" bundle verify --conformance "$CARGO_TARGET_DIR/debug/examples/libnative_v3.so"
           python3 .github/scripts/abi-v3-source.py --host "$RUNNER_TEMP/ci-bins/hya" \
             --sdk "$sdk"/hya-abi-v3-sdk-*.tar.gz --source registry
           python3 .github/scripts/abi-v3-source.py --host "$RUNNER_TEMP/ci-bins/hya" \
@@ -542,11 +559,47 @@ jobs:
       - name: Verify landing page, run Astro tests/build, and check assembled Pages output
         run: npm run ci-check
 
+  sdk-compatibility:
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - if: needs.changes.outputs.sdk_change != 'unchanged'
+        uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/setup-bun
+      - name: Exercise compatibility rules including optional arguments
+        run: |
+          bun install --cwd packages/hya-tui-sdk --frozen-lockfile
+          bun test ./.github/scripts/sdk_tui_compat.test.ts
+      - name: Test the actual standalone client and TUI archives
+        if: needs.changes.outputs.sdk_change != 'unchanged'
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --target "$(rustc -vV | awk '/^host: /{print $2}')"
+          python3 -B scripts/test_package_sdk_components.py
+          bash .github/scripts/check-sdk-components.sh
+      - name: Reject removals within a major and additions in a patch
+        if: needs.changes.outputs.sdk_change == 'minor' || needs.changes.outputs.sdk_change == 'patch'
+        env:
+          BASE: ${{ needs.changes.outputs.sdk_base }}
+          CHANGE: ${{ needs.changes.outputs.sdk_change }}
+        run: |
+          RUSTFLAGS='' cargo install --locked cargo-semver-checks --version '=0.52.0'
+          for pkg in hya-bus hya-bundle-sdk hya-api hya-native-v3-wire hya-domain; do
+            cargo semver-checks check-release -p "$pkg" --all-features --baseline-rev "$BASE" --release-type "$CHANGE"
+          done
+          bun .github/scripts/sdk_tui_compat.ts "$BASE" "$CHANGE"
+
   ci-gate:
     name: ci-gate
     if: ${{ always() && !cancelled() }}
     needs:
       - changes
+      - sdk-compatibility
       - darwin-lint
       - build-bin
       - frontend
@@ -604,8 +657,11 @@ jobs:
               )
               sys.exit(1)
 
+          if raw_outputs.get("sdk_change") not in ("unchanged", "patch", "minor", "major"):
+              sys.exit("ERROR: invalid or missing sdk_change")
           expected_results = {
               "changes": "success",
+              "sdk-compatibility": "success",
               "darwin-lint": "success" if flags["rust"] else "skipped",
               "build-bin": "success" if flags["build_bin"] else "skipped",
               "frontend": "success" if flags["frontend"] else "skipped",

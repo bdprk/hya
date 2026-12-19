@@ -354,7 +354,15 @@ impl PermissionRequests {
             *self = Self::new(self.store.clone());
         }
         let mut batches = Some(engine.attach_step_approvals());
-        let mut turn_events = Some(engine.bus().subscribe());
+        let mut turn_events = Some(engine.bus().subscribe_filtered(Arc::new(|env| {
+            matches!(
+                env.event,
+                Event::MessageFinished {
+                    role: Role::Assistant,
+                    ..
+                }
+            )
+        })));
         self.engine = Some(engine.clone());
         let engine = engine.clone();
         let b = self.clone();

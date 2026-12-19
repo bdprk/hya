@@ -1,6 +1,7 @@
 //! Authenticated prelude for paired streams. Never dispatch application data
 //! until the pinned hybrid handshake AND the current device proof succeeded.
 use super::{
+    client::{ClientConfig, RelayClient},
     keys::Psk,
     link::RelayLink,
     secure::{self, PairedStream},
@@ -113,12 +114,22 @@ impl Ticket {
         }
         Ok(link)
     }
-    async fn connect(&self) -> io::Result<PairedStream> {
+    /// A relay client for this ticket's route. Share one across the streams
+    /// opened with the ticket, so they reuse its relay connection.
+    pub fn client(&self) -> io::Result<RelayClient> {
         let link = self.route()?;
+        if self.worker {
+            RelayClient::cloudflare(link.address().clone(), link.room_id().clone(), None)
+        } else {
+            RelayClient::from_link(&link, ClientConfig::default())
+        }
+        .map_err(io::Error::other)
+    }
+    async fn connect(&self, client: &RelayClient) -> io::Result<PairedStream> {
         secure::connect(
-            &link,
+            client,
+            &self.route()?,
             self.pin.as_slice().try_into().map_err(|_| invalid())?,
-            self.worker,
         )
         .await
     }
@@ -269,8 +280,13 @@ impl Device {
             label,
         })
     }
-    async fn prove(&self, t: &Ticket, session: &[u8; 32]) -> io::Result<(PairedStream, String)> {
-        let mut io = t.connect().await?;
+    async fn prove(
+        &self,
+        t: &Ticket,
+        client: &RelayClient,
+        session: &[u8; 32],
+    ) -> io::Result<(PairedStream, String)> {
+        let mut io = t.connect(client).await?;
         let challenge: Challenge = read(&mut io).await?;
         if challenge.id != t.id
             || challenge.nonce.len() != 32
@@ -304,7 +320,11 @@ impl Device {
         let t = Ticket::parse(offer, true)?;
         tokio::time::timeout(Duration::from_secs(20), async {
             let (mut io, _) = self
-                .prove(&t, Psk::generate().map_err(io::Error::other)?.as_bytes())
+                .prove(
+                    &t,
+                    &t.client()?,
+                    Psk::generate().map_err(io::Error::other)?.as_bytes(),
+                )
                 .await?;
             let receipt: Ready = read(&mut io).await?;
             if !receipt.ticket.is_empty() || receipt.id != t.id {
@@ -322,6 +342,7 @@ impl Device {
             Duration::from_secs(25),
             self.prove(
                 &invite,
+                &invite.client()?,
                 Psk::generate().map_err(io::Error::other)?.as_bytes(),
             ),
         )
@@ -345,15 +366,25 @@ impl Device {
         Ok(ready)
     }
     pub async fn open(&self, url: &str) -> io::Result<PairedStream> {
-        self.open_in(url, Psk::generate().map_err(io::Error::other)?.as_bytes())
-            .await
-    }
-    /// Share one random session identifier across the concurrent connections
-    /// of a running client. Never persist it with the grant.
-    pub async fn open_in(&self, url: &str, session: &[u8; 32]) -> io::Result<PairedStream> {
         let grant = Ticket::parse(url, false)?;
+        self.open_in(
+            &grant,
+            &grant.client()?,
+            Psk::generate().map_err(io::Error::other)?.as_bytes(),
+        )
+        .await
+    }
+    /// Share one random session identifier and one `grant.client()` across the
+    /// concurrent connections of a running client. Never persist the session
+    /// with the grant.
+    pub async fn open_in(
+        &self,
+        grant: &Ticket,
+        client: &RelayClient,
+        session: &[u8; 32],
+    ) -> io::Result<PairedStream> {
         tokio::time::timeout(Duration::from_secs(25), async {
-            let (mut io, _) = self.prove(&grant, session).await?;
+            let (mut io, _) = self.prove(grant, client, session).await?;
             let ready: Ready = read(&mut io).await?;
             if ready.id != grant.id || !ready.ticket.is_empty() {
                 return Err(denied());

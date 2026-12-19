@@ -448,6 +448,30 @@ describe("Lifecycle controllers and single-RPC startup", () => {
     views.dispose()
   })
 
+  test("SessionViews re-reads a subagent transcript at message boundaries, not on every folded tool update", async () => {
+    let tails = 0, emit!: (seq: number, ev: Record<string, unknown>) => void
+    const opened = Promise.withResolvers<void>()
+    const views = new SessionViews({
+      request: (async () => ({ id: "s1", agent: "a", workdir: "/w" })) as never,
+      listMessages: async () => [],
+      listEventsSince: async () => [],
+      listMessagesTail: async () => { tails++; return { messages: [], hasMore: false, nextCursor: undefined } },
+      streamSession: (async (_id: string, _since: string, onFrame: (f: unknown) => void, sig: AbortSignal, onOpen?: () => Promise<void>) => {
+        await onOpen?.(); emit = (seq, ev) => onFrame({ event: { seq: String(seq), session: "s1", ...ev } }); opened.resolve()
+        await new Promise((r) => sig.addEventListener("abort", r, { once: true }))
+      }) as never,
+    })
+    const view = views.acquire("/work", "s1")
+    await opened.promise
+    const base = tails
+    emit(1, { messageStarted: { message: "m1", role: "ROLE_ASSISTANT" } })
+    emit(2, { partStarted: { message: "m1", part: "p1", kind: "tool_call", tool: "bash" } })
+    for (let seq = 3; seq < 7; seq++) { await Bun.sleep(260); emit(seq, { toolStateChanged: { message: "m1", part: "p1", state: seq < 6 ? "TOOL_EXECUTION_STATE_RUNNING" : "TOOL_EXECUTION_STATE_OK" } }) }
+    await Bun.sleep(300)
+    expect(tails - base).toBe(1)
+    view.release(); views.dispose()
+  })
+
   test("createSessionKeeper archives used sessions and leaves unused ones", async () => {
     const archived: string[] = []
     const keeper = createSessionKeeper({

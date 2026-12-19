@@ -331,6 +331,74 @@ impl SessionStore {
     /// Replay a root and all its descendants in durable global sequence order,
     /// including acknowledged writes still waiting for SQLite.
     pub async fn replay_tree(&self, root: SessionId) -> Result<Vec<Envelope>, StoreError> {
+        self.read_tree(
+            root,
+            "replay_tree",
+            "seq, session_id, ts, payload",
+            |row, session, seq| {
+                Ok(Envelope {
+                    seq: EventSeq(seq.max(0) as u64),
+                    ts_millis: row.try_get("ts").map_err(sqlite)?,
+                    event: decode_event(row.try_get("payload").map_err(sqlite)?, session, seq)?,
+                })
+            },
+            Envelope::clone,
+            |env| env.seq,
+        )
+        .await
+    }
+
+    /// The sequence numbers [`SessionStore::replay_tree`] would return, without
+    /// reading or decoding payloads.
+    pub async fn tree_event_seqs(&self, root: SessionId) -> Result<Vec<EventSeq>, StoreError> {
+        self.read_tree(
+            root,
+            "tree_event_seqs",
+            "seq, session_id",
+            |_, _, seq| Ok(EventSeq(seq.max(0) as u64)),
+            |env| env.seq,
+            |seq| *seq,
+        )
+        .await
+    }
+
+    /// The sequence numbers [`SessionStore::replay`] would return, without
+    /// reading or decoding payloads.
+    pub async fn event_seqs(&self, session: SessionId) -> Result<Vec<EventSeq>, StoreError> {
+        let queued_tail = self
+            .write_queue
+            .as_ref()
+            .map(|q| q.queued_envelopes_for(session, 0));
+        let mut seqs: Vec<EventSeq> = self
+            .run_read_bounded("event_seqs", async |conn| {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT seq FROM event_log WHERE session_id = ? ORDER BY seq",
+                )
+                .bind(session.storage_key())
+                .fetch_all(conn)
+                .await
+                .map_err(sqlite)
+            })
+            .await?
+            .into_iter()
+            .map(|seq| EventSeq(seq.max(0) as u64))
+            .collect();
+        if let Some(tail) = queued_tail {
+            let disk_max = seqs.last().copied().unwrap_or(EventSeq(0));
+            seqs.extend(tail.iter().map(|env| env.seq).filter(|seq| *seq > disk_max));
+        }
+        Ok(seqs)
+    }
+
+    async fn read_tree<T>(
+        &self,
+        root: SessionId,
+        operation: &'static str,
+        columns: &str,
+        from_row: impl Fn(&sqlx::sqlite::SqliteRow, SessionId, i64) -> Result<T, StoreError>,
+        from_queue: impl Fn(&Envelope) -> T,
+        seq_of: impl Fn(&T) -> EventSeq,
+    ) -> Result<Vec<T>, StoreError> {
         // Capture the queue first: a concurrent flush can overlap the SELECT,
         // but cannot remove an envelope from both snapshots.
         let queued = self
@@ -338,48 +406,22 @@ impl SessionStore {
             .as_ref()
             .map(|q| q.acknowledged_batches())
             .unwrap_or_default();
-        let (rows, mut known_sessions) = self
-            .run_read_bounded("replay_tree", async |conn| {
-                let mut read = conn.begin().await.map_err(sqlite)?;
-                let rows = sqlx::query(
-                    "WITH RECURSIVE tree(id) AS (
+        let sql = format!(
+            "WITH RECURSIVE tree(id) AS (
                 SELECT ? UNION SELECT s.id FROM session s JOIN tree t ON s.parent_id = t.id
-            ) SELECT seq, session_id, ts, payload FROM event_log
-              WHERE session_id IN (SELECT id FROM tree) ORDER BY seq",
-                )
-                .bind(root.storage_key())
-                .fetch_all(&mut *read)
-                .await
-                .map_err(sqlite)?;
-                let creates: std::collections::HashSet<_> = queued
-                    .iter()
-                    .flat_map(|batch| &batch.events)
-                    .filter_map(|(_, envelope, _)| match envelope.event {
-                        Event::SessionCreated { session, .. } => Some(session),
-                        _ => None,
-                    })
-                    .collect();
-                let mut known = std::collections::HashSet::new();
+            ) SELECT {columns} FROM event_log
+              WHERE session_id IN (SELECT id FROM tree) ORDER BY seq"
+        );
+        let (rows, mut known_sessions) = self
+            .run_read_bounded(operation, async |conn| {
+                let mut read = conn.begin().await.map_err(sqlite)?;
+                let rows = sqlx::query(&sql)
+                    .bind(root.storage_key())
+                    .fetch_all(&mut *read)
+                    .await
+                    .map_err(sqlite)?;
                 // Read both tables at one snapshot even if the queue flushes meanwhile.
-                let ids: Vec<_> = creates.into_iter().collect();
-                for chunk in ids.chunks(500) {
-                    let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-                        "SELECT id FROM session WHERE id IN (",
-                    );
-                    let mut values = query.separated(",");
-                    for id in chunk {
-                        values.push_bind(id.storage_key());
-                    }
-                    query.push(")");
-                    for key in query
-                        .build_query_scalar::<Vec<u8>>()
-                        .fetch_all(&mut *read)
-                        .await
-                        .map_err(sqlite)?
-                    {
-                        known.insert(decode_session_key(&key)?);
-                    }
-                }
+                let known = known_queued_sessions(&mut read, &queued).await?;
                 read.commit().await.map_err(sqlite)?;
                 Ok((rows, known))
             })
@@ -391,11 +433,7 @@ impl SessionStore {
                 decode_session_key(row.try_get::<&[u8], _>("session_id").map_err(sqlite)?)?;
             let seq: i64 = row.try_get("seq").map_err(sqlite)?;
             sessions.insert(session);
-            envelopes.push(Envelope {
-                seq: EventSeq(seq.max(0) as u64),
-                ts_millis: row.try_get("ts").map_err(sqlite)?,
-                event: decode_event(row.try_get("payload").map_err(sqlite)?, session, seq)?,
-            });
+            envelopes.push(from_row(&row, session, seq)?);
         }
         if !queued.is_empty() {
             // Queued creates are in submission order, with parents before
@@ -418,11 +456,11 @@ impl SessionStore {
                         .events
                         .iter()
                         .filter(|(session, _, _)| sessions.contains(session))
-                        .map(|(_, envelope, _)| envelope.clone()),
+                        .map(|(_, envelope, _)| from_queue(envelope)),
                 );
             }
-            envelopes.sort_unstable_by_key(|env| env.seq);
-            envelopes.dedup_by_key(|env| env.seq);
+            envelopes.sort_unstable_by_key(&seq_of);
+            envelopes.dedup_by_key(|env| seq_of(env));
         }
         Ok(envelopes)
     }
@@ -575,6 +613,71 @@ impl SessionStore {
             }
         }
         Ok(children)
+    }
+
+    /// Return every descendant of `root` with its parent, in creation order,
+    /// with one recursive query instead of one per tree node. Merges
+    /// acknowledged queued `SessionCreated` events like `replay_tree`.
+    pub async fn list_descendant_sessions(
+        &self,
+        root: SessionId,
+    ) -> Result<Vec<(SessionId, SessionId)>, StoreError> {
+        let queued = self
+            .write_queue
+            .as_ref()
+            .map(|q| q.acknowledged_batches())
+            .unwrap_or_default();
+        async fn rows(
+            conn: &mut SqliteConnection,
+            root: SessionId,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+            sqlx::query_as(
+                "WITH RECURSIVE tree(id, parent_id, rid) AS (
+                SELECT id, parent_id, rowid FROM session WHERE parent_id = ?
+                UNION SELECT s.id, s.parent_id, s.rowid FROM session s JOIN tree t ON s.parent_id = t.id
+            ) SELECT id, parent_id FROM tree ORDER BY rid",
+            )
+            .bind(root.storage_key())
+            .fetch_all(conn)
+            .await
+            .map_err(sqlite)
+        }
+        let (rows, mut known_sessions) = self
+            .run_read_bounded("list_descendant_sessions", async |conn| {
+                if queued.is_empty() {
+                    return Ok((rows(conn, root).await?, Default::default()));
+                }
+                // Read both tables at one snapshot even if the queue flushes meanwhile.
+                let mut read = conn.begin().await.map_err(sqlite)?;
+                let tree = rows(&mut read, root).await?;
+                let known = known_queued_sessions(&mut read, &queued).await?;
+                read.commit().await.map_err(sqlite)?;
+                Ok((tree, known))
+            })
+            .await?;
+        let mut tree = Vec::with_capacity(rows.len());
+        let mut sessions = std::collections::HashSet::from([root]);
+        for (id, parent) in rows {
+            let session = decode_session_key(&id)?;
+            if sessions.insert(session) {
+                tree.push((session, decode_session_key(&parent)?));
+            }
+        }
+        // Queued creates are in submission order, with parents before children.
+        for batch in &queued {
+            for (_, envelope, _) in &batch.events {
+                if let Event::SessionCreated {
+                    session, parent, ..
+                } = envelope.event
+                    && known_sessions.insert(session)
+                    && let Some(parent) = parent.filter(|p| sessions.contains(p))
+                {
+                    sessions.insert(session);
+                    tree.push((session, parent));
+                }
+            }
+        }
+        Ok(tree)
     }
 
     /// Delete all state owned by a session and every descendant in one
@@ -779,18 +882,12 @@ impl SessionStore {
         };
         require_durable_view()?;
         self.run_read_bounded("find_sessions_with_extension", async |conn| {
-            let rows = sqlx::query(
-                "SELECT DISTINCT session_id FROM event_log \
-                 WHERE json_extract(payload, '$.type') = 'extension' \
-                   AND json_extract(payload, '$.bundle') = ? \
-                   AND json_extract(payload, '$.kind') = ? \
-                 ORDER BY session_id",
-            )
-            .bind(bundle)
-            .bind(kind)
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(sqlite)?;
+            let rows = sqlx::query(EXTENSION_SESSIONS)
+                .bind(bundle)
+                .bind(kind)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(sqlite)?;
             require_durable_view()?;
             rows.into_iter()
                 .map(|row| {
@@ -956,7 +1053,7 @@ impl SessionStore {
     /// enough events were folded since the last one.
     async fn cached_projection(&self, session: SessionId) -> Result<Arc<Projection>, StoreError> {
         self.projections
-            .render_async(session, &self.cached_base(session).await?)
+            .render_async(session, &mut self.cached_base(session).await?)
             .await
     }
 
@@ -989,7 +1086,7 @@ impl SessionStore {
         {
             return Ok(projection);
         }
-        let (projection, persisted_seq, unpersisted, allow_snapshot) = match &self.write_queue {
+        let (mut projection, persisted_seq, unpersisted, allow_snapshot) = match &self.write_queue {
             None => {
                 let (prepared, p, u) = self
                     .run_read_bounded("read_projection", async |conn| {
@@ -1105,7 +1202,7 @@ impl SessionStore {
                     if self.projections.reducers_epoch() == reducers_epoch {
                         let payload = self
                             .projections
-                            .render_async(session, &projection)
+                            .render_async(session, &mut projection)
                             .await?
                             .encode_snapshot_with(&self.projections.signature())?;
                         let mut conn = self.writer_pool.acquire().await.map_err(sqlite)?;
@@ -1149,7 +1246,7 @@ impl SessionStore {
         if let Some(queue) = &self.write_queue {
             queue.check_disk_readable()?;
             if !self.session_index.is_enabled() && !self.session_index.is_permanently_disabled() {
-                let _ = queue.ensure_session_index_seeded().await;
+                let _ = queue.ensure_session_index_seeded(&self.read_pool).await;
             }
         }
         Ok(Some(&self.session_index))
@@ -1616,6 +1713,49 @@ pub(crate) async fn file_store_test_lock() -> tokio::sync::MutexGuard<'static, (
     LOCK.lock().await
 }
 
+/// Sessions holding an `Event::Extension` of `(bundle, kind)`. The `GLOB`
+/// prefix (serde writes the tag first) skips JSON parsing of other events.
+const EXTENSION_SESSIONS: &str = "SELECT DISTINCT session_id FROM event_log \
+     WHERE payload GLOB '{\"type\":\"extension\",*' \
+       AND json_extract(payload, '$.bundle') = ? AND json_extract(payload, '$.kind') = ? \
+     ORDER BY session_id";
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod event_contract_tests;
+
+/// Sessions created by queued batches that SQLite already holds, read in the
+/// caller's snapshot: a queued create for a known session does not move it.
+async fn known_queued_sessions(
+    read: &mut SqliteConnection,
+    queued: &[Arc<write_queue::QueuedOp>],
+) -> Result<std::collections::HashSet<SessionId>, StoreError> {
+    let ids: std::collections::HashSet<_> = queued
+        .iter()
+        .flat_map(|batch| &batch.events)
+        .filter_map(|(_, envelope, _)| match envelope.event {
+            Event::SessionCreated { session, .. } => Some(session),
+            _ => None,
+        })
+        .collect();
+    let ids: Vec<_> = ids.into_iter().collect();
+    let mut known = std::collections::HashSet::new();
+    for chunk in ids.chunks(500) {
+        let mut query =
+            sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT id FROM session WHERE id IN (");
+        let mut values = query.separated(",");
+        for id in chunk {
+            values.push_bind(id.storage_key());
+        }
+        query.push(")");
+        for key in query
+            .build_query_scalar::<Vec<u8>>()
+            .fetch_all(&mut *read)
+            .await
+            .map_err(sqlite)?
+        {
+            known.insert(decode_session_key(&key)?);
+        }
+    }
+    Ok(known)
+}

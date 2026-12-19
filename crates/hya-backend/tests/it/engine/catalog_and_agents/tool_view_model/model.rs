@@ -220,10 +220,22 @@ fn view_aliases(
     Ok(out)
 }
 
+/// A name a model provider accepts and the kernel does not keep for its
+/// own tools.
+fn model_name(n: &str) -> bool {
+    n.len() <= 64
+        && n.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && !["rewrite", "todo"].contains(&n)
+}
+
+/// The names `sel` is offered under. With `uri`, a registered URI scheme,
+/// a view that reads no files gets a `read` serving only URI schemes.
 fn offer(
     p: &[Cand],
     sel: &BTreeSet<usize>,
     aliases: &BTreeMap<usize, Vec<&'static str>>,
+    uri: bool,
 ) -> Result<Offer, ()> {
     let (mut names, mut skills) = (BTreeMap::new(), BTreeSet::new());
     for &i in sel {
@@ -237,19 +249,26 @@ fn offer(
                 .expands
                 .map_or_else(|| n.to_owned(), |t| format!("{n}__{t}"));
             // One name means one thing.
-            if names.insert(n, c.runs.to_owned()).is_some() {
+            if !model_name(&n) || names.insert(n, c.runs.to_owned()).is_some() {
                 return Err(());
             }
         }
     }
+    if uri
+        && p.iter().any(|c| c.id == "harness:tool/read")
+        && !names.contains_key("read")
+        && !names.values().any(|r| r == "read")
+    {
+        names.insert("read".into(), "uri-read".into());
+    }
     Ok((names, skills))
 }
 
-/// What an agent is offered on its own.
-pub fn own(a: &Agent) -> Result<Offer, ()> {
+/// What an agent is offered on its own; `uri` as for [`offer`].
+pub fn own(a: &Agent, uri: bool) -> Result<Offer, ()> {
     let p = plane(a.bundle);
     let sel = select(a, &p)?;
-    let offered = offer(&p, &sel, &view_aliases(a, &p, &sel)?)?;
+    let offered = offer(&p, &sel, &view_aliases(a, &p, &sel)?, uri)?;
     if a.advertise.iter().any(|n| !offered.0.contains_key(*n)) {
         return Err(());
     }
@@ -327,9 +346,9 @@ pub fn passes(s: &Agent, named: bool) -> Refused {
 
 /// What child `c` is offered under `refused`: its own view less every
 /// refused thing it runs or knows by a refused name. Never an error its
-/// own view does not have.
-pub fn child(c: &Agent, refused: &Refused) -> Result<Offer, ()> {
-    own(c)?;
+/// own view does not have, and always one it has.
+pub fn child(c: &Agent, refused: &Refused, uri: bool) -> Result<Offer, ()> {
+    own(c, uri)?;
     let p = plane(c.bundle);
     let mut sel = select(c, &p)?;
     let aliases = view_aliases(c, &p, &sel)?;
@@ -355,5 +374,7 @@ pub fn child(c: &Agent, refused: &Refused) -> Result<Offer, ()> {
     if gone.iter().any(|&i| p[i].id == "harness:tool/skill") {
         sel.retain(|&i| p[i].kind != Kind::Skill || p[i].local);
     }
-    offer(&p, &sel, &aliases)
+    // What depends on the whole view, such as the URI-only `read`, follows
+    // from what is left.
+    offer(&p, &sel, &aliases, uri)
 }

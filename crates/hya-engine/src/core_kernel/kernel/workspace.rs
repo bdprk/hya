@@ -58,12 +58,7 @@ impl WorkspaceWatches {
         }
         #[cfg(target_os = "linux")]
         {
-            let mut h = lock(HUB.as_ref().ok()?);
-            let rev = h.fence().ok()?;
-            _path
-                .parent()
-                .is_some_and(|p| h.dirs.contains_key(p))
-                .then_some((1, rev))
+            lock(HUB.as_ref().ok()?).path_revision(_path)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -100,29 +95,26 @@ impl WorkspaceWatches {
         inventory: bool,
     ) -> Batch {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Some(dir) = &proj.session.workdir {
-            let (rs, p, exclusions) = (
-                self.readers.clone(),
-                PathBuf::from(dir),
-                store.workspace_exclusions(),
-            );
-            let (v, pend) = (proj.clone(), pending.clone());
-            let task = tokio::task::spawn_blocking(move || {
-                let known = overlay(&v.session.files, pend);
-                native::changes(&rs, &p, exclusions, session, &known, inventory)
-            });
-            if let Ok(Ok(Some(b))) = task.await {
-                return b;
-            }
-        }
+        let (rs, exclusions) = (self.readers.clone(), store.workspace_exclusions());
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = (store, session, inventory);
-        let known = overlay(&proj.session.files, pending);
-        Batch {
-            files: file_stamp::external_changes(&known).await,
+        tokio::task::spawn_blocking(move || {
+            let known = overlay(&proj.session.files, pending);
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            cut: None,
-        }
+            if let Some(dir) = &proj.session.workdir
+                && let Ok(Some(b)) =
+                    native::changes(&rs, Path::new(dir), exclusions, session, &known, inventory)
+            {
+                return b;
+            }
+            Batch {
+                files: file_stamp::external_changes(&known),
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                cut: None,
+            }
+        })
+        .await
+        .unwrap_or_default()
     }
     pub(super) async fn tool_cut(&self, _dir: &Path, _session: SessionId) -> ToolFileCheckpoint {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -252,6 +244,36 @@ mod tests {
         Ok(())
     }
 
+    // An unreadable subdirectory must not turn every round into a failed full walk.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unreadable_directory_is_skipped_by_the_watch_and_the_inventory() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let (locked, file) = (root.join("locked"), root.join("seen.rs"));
+        fs::create_dir(&locked)?;
+        fs::write(locked.join("hidden.rs"), "x")?;
+        fs::write(&file, "old")?;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+        let (readers, session) = (Readers::default(), SessionId::new());
+        let mut known = BTreeMap::new();
+        let first = native::changes(&readers, &root, Vec::new(), session, &known, true);
+        let second = first.and_then(|b| {
+            let b = b.ok_or_else(|| io::Error::other("the inventory gave up on the root"))?;
+            for f in &b.files {
+                known.insert(f.path.clone(), f.clone());
+            }
+            b.committed();
+            fs::write(&file, "edited")?;
+            native::changes(&readers, &root, Vec::new(), session, &known, true)
+        });
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
+        let second = second?.ok_or_else(|| io::Error::other("the root lost its watch"))?;
+        assert!(second.files.iter().any(|f| Path::new(&f.path) == file));
+        Ok(())
+    }
+
     #[test]
     fn directories_created_later_keep_the_root_skip_list() -> io::Result<()> {
         let (temp, outside) = (tempfile::tempdir()?, tempfile::tempdir()?);
@@ -277,6 +299,28 @@ mod tests {
         for d in ["target", "node_modules", ".hya/jobs", ".venv"] {
             assert!(!hub.dirs.contains_key(&root.join(d)), "{d} is watched");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn path_revisions_ignore_other_workspaces() -> io::Result<()> {
+        let (a, b) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let watches = WorkspaceWatches::default();
+        let (session, known) = (SessionId::new(), BTreeMap::new());
+        let mut files = Vec::new();
+        for dir in [&a, &b] {
+            let root = dir.path().canonicalize()?;
+            fs::write(root.join("file"), "old")?;
+            let batch =
+                native::changes(&watches.readers, &root, Vec::new(), session, &known, true)?;
+            batch.unwrap().committed();
+            files.push(root.join("file"));
+        }
+        let revs: Vec<_> = files.iter().map(|f| watches.path_revision(f)).collect();
+        assert!(revs.iter().all(Option::is_some));
+        fs::write(&files[1], "edited")?;
+        assert_eq!(watches.path_revision(&files[0]), revs[0]);
+        assert_ne!(watches.path_revision(&files[1]), revs[1]);
         Ok(())
     }
 
@@ -488,7 +532,8 @@ mod tests {
         let backing_off = changes().err().map(|e| e.kind());
         assert_eq!(backing_off, Some(io::ErrorKind::WouldBlock));
         assert!(!lock(&readers).roots.contains_key(&root));
-        lock(&readers).failed.insert(root.clone(), Instant::now());
+        let retry = (Instant::now(), super::tracking::RETRY_AFTER);
+        lock(&readers).failed.insert(root.clone(), retry);
         let batch = changes()?.unwrap();
         assert_eq!(batch.files.len(), 1);
         assert!(!lock(&readers).failed.contains_key(&root));

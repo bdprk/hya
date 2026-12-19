@@ -38,6 +38,33 @@ async fn memory_guarded_append_notifies_placement_observer() {
 }
 
 #[tokio::test]
+async fn unarchived_workdirs_come_from_placements_without_folding() {
+    use hya_session::store::ports::HostIndex;
+    let store = SessionStore::connect(":memory:").await.unwrap();
+    let (root, child, archived) = (SessionId::new(), SessionId::new(), SessionId::new());
+    for (s, parent, workdir) in [
+        (root, None, "/w/root"),
+        (child, Some(root), "/w/child"),
+        (archived, None, "/w/archived"),
+    ] {
+        let created = crate::events::project_session(s, parent, "build", "fake", workdir);
+        store.append_event(s, &created).await.unwrap();
+    }
+    let archive = crate::events::archive(archived, 1.into());
+    store.append_event(archived, &archive).await.unwrap();
+    let cached = store.projections.known_sessions().len();
+
+    let mut workdirs = store.unarchived_workdirs().await.unwrap();
+    workdirs.sort();
+    assert_eq!(workdirs, ["/w/child", "/w/root"]);
+    let placements = store.session_placements().await.unwrap();
+    assert_eq!(placements[&child].parent, Some(root));
+    assert_eq!(placements[&child].workdir, "/w/child");
+    assert_eq!(placements[&root].parent, None);
+    assert_eq!(store.projections.known_sessions().len(), cached);
+}
+
+#[tokio::test]
 async fn non_canonical_json_archive_and_files_changed_are_indexed() {
     let store = SessionStore::connect(":memory:").await.unwrap();
     let project = ProjectId::new();

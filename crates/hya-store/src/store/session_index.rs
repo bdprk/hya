@@ -8,11 +8,11 @@
 use crate::store::error::sqlite;
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{PoisonError, RwLock};
 
 use hya_domain::domain::{Envelope, Event, ProjectId, SessionId};
-use sqlx::{Row as _, SqlitePool};
+use sqlx::{Row as _, SqliteConnection, SqlitePool};
 
 use crate::store::{SessionInfo, StoreError, decode_session_key};
 
@@ -42,7 +42,25 @@ pub(crate) struct SessionSummaryIndex {
     enabled: AtomicBool,
     permanently_disabled: AtomicBool,
     entries: RwLock<HashMap<SessionId, Entry>>,
+    /// Bumped under the entries lock by every removal, so a seed read
+    /// outside the writer barrier can tell that rows it saw may be gone.
+    removals: AtomicU64,
+    /// One seed read at a time: later callers wait and reuse its result.
+    pub(crate) seeding: tokio::sync::Mutex<()>,
 }
+
+/// Index rows read from one SQLite snapshot that ends at `seq`.
+pub(crate) struct Seed {
+    entries: HashMap<SessionId, Entry>,
+    seq: i64,
+    removals: u64,
+}
+
+const SEED_ROWS: &str = "SELECT e.session_id, MIN(e.ts) AS started, MAX(e.ts) AS updated, \
+                                COUNT(*) AS n, s.id IS NOT NULL AS has_session, s.parent_id, \
+                                s.project_id \
+                         FROM event_log e \
+                         LEFT JOIN session s ON s.id = e.session_id";
 
 impl SessionSummaryIndex {
     pub(crate) fn new() -> Self {
@@ -76,13 +94,12 @@ impl SessionSummaryIndex {
         self.invalidate();
     }
 
-    /// A later list can seed a fresh index under the writer barrier.
+    /// A later list seeds a fresh index.
     pub(super) fn invalidate(&self) {
         self.enabled.store(false, Ordering::Release);
-        self.entries
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        let mut guard = self.entries.write().unwrap_or_else(PoisonError::into_inner);
+        self.removals.fetch_add(1, Ordering::AcqRel);
+        guard.clear();
     }
 
     pub(crate) fn contains_any(&self, sessions: &[SessionId]) -> bool {
@@ -93,56 +110,55 @@ impl SessionSummaryIndex {
         sessions.iter().any(|session| guard.contains_key(session))
     }
 
-    /// Seed the index once from the sole writer connection before the queue starts.
-    pub(crate) async fn seed_from_pool(&self, pool: &SqlitePool) -> Result<(), StoreError> {
-        let rows = sqlx::query(
-            "SELECT e.session_id, MIN(e.ts) AS started, MAX(e.ts) AS updated, COUNT(*) AS n, \
-                    s.id IS NOT NULL AS has_session, s.parent_id, s.project_id \
-             FROM event_log e \
-             LEFT JOIN session s ON s.id = e.session_id \
-             GROUP BY e.session_id",
-        )
-        .fetch_all(pool)
-        .await
-        .map_err(sqlite)?;
-        let mut map = HashMap::with_capacity(rows.len());
-        for row in rows {
-            let key: Vec<u8> = row.try_get("session_id").map_err(sqlite)?;
-            let session = decode_session_key(&key)?;
-            let started_millis: i64 = row.try_get("started").map_err(sqlite)?;
-            let updated_millis: i64 = row.try_get("updated").map_err(sqlite)?;
-            let n: i64 = row.try_get("n").map_err(sqlite)?;
-            let has_session_created: bool = row.try_get("has_session").map_err(sqlite)?;
-            let parent = row
-                .try_get::<Option<Vec<u8>>, _>("parent_id")
-                .map_err(sqlite)?
-                .map(|raw| decode_session_key(&raw))
-                .transpose()?;
-            let project = row
-                .try_get::<Option<String>, _>("project_id")
-                .map_err(sqlite)?
-                .map(|raw| {
-                    raw.parse().map_err(|error| {
-                        StoreError::SessionKeyData(format!(
-                            "invalid project for {session}: {error}"
-                        ))
+    /// Read the index from one read snapshot, outside the writer barrier.
+    pub(crate) async fn read_seed(&self, pool: &SqlitePool) -> Result<Seed, StoreError> {
+        let removals = self.removals.load(Ordering::Acquire);
+        let mut tx = pool.begin().await.map_err(sqlite)?;
+        let seq: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM event_log")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(sqlite)?;
+        let entries = read_rows(&mut tx, None).await?;
+        tx.rollback().await.map_err(sqlite)?;
+        Ok(Seed {
+            entries,
+            seq,
+            removals,
+        })
+    }
+
+    /// Under the writer barrier, add the events committed after `seed` and
+    /// enable the index. Reseed from the whole log if a removal raced it.
+    pub(crate) async fn finish_seed(
+        &self,
+        pool: &SqlitePool,
+        seed: Seed,
+    ) -> Result<(), StoreError> {
+        let mut conn = pool.acquire().await.map_err(sqlite)?;
+        let Seed {
+            mut entries,
+            seq,
+            removals,
+        } = seed;
+        if self.removals.load(Ordering::Acquire) == removals {
+            for (session, tail) in read_rows(&mut conn, Some(seq)).await? {
+                entries
+                    .entry(session)
+                    .and_modify(|entry| {
+                        entry.started_millis = entry.started_millis.min(tail.started_millis);
+                        entry.updated_millis = entry.updated_millis.max(tail.updated_millis);
+                        entry.events += tail.events;
+                        entry.has_session_created = tail.has_session_created;
+                        entry.parent = tail.parent;
+                        entry.project = tail.project;
                     })
-                })
-                .transpose()?;
-            map.insert(
-                session,
-                Entry {
-                    started_millis,
-                    updated_millis,
-                    events: n.max(0) as u64,
-                    has_session_created,
-                    parent,
-                    project,
-                },
-            );
+                    .or_insert(tail);
+            }
+        } else {
+            entries = read_rows(&mut conn, None).await?;
         }
         let mut guard = self.entries.write().unwrap_or_else(PoisonError::into_inner);
-        *guard = map;
+        *guard = entries;
         drop(guard);
         self.enabled.store(true, Ordering::Release);
         Ok(())
@@ -182,10 +198,11 @@ impl SessionSummaryIndex {
     }
 
     pub(crate) fn remove_all(&self, sessions: impl IntoIterator<Item = SessionId>) {
+        let mut guard = self.entries.write().unwrap_or_else(PoisonError::into_inner);
+        self.removals.fetch_add(1, Ordering::AcqRel);
         if !self.is_enabled() {
             return;
         }
-        let mut guard = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         for session in sessions {
             guard.remove(&session);
         }
@@ -277,4 +294,62 @@ impl SessionSummaryIndex {
         out.truncate(limit);
         Some(out)
     }
+}
+
+/// Per-session summaries of the whole log, or of the events after `after`.
+async fn read_rows(
+    conn: &mut SqliteConnection,
+    after: Option<i64>,
+) -> Result<HashMap<SessionId, Entry>, StoreError> {
+    let rows = match after {
+        None => {
+            sqlx::query(&format!("{SEED_ROWS} GROUP BY e.session_id"))
+                .fetch_all(&mut *conn)
+                .await
+        }
+        Some(seq) => {
+            sqlx::query(&format!(
+                "{SEED_ROWS} WHERE e.seq > ? GROUP BY e.session_id"
+            ))
+            .bind(seq)
+            .fetch_all(&mut *conn)
+            .await
+        }
+    }
+    .map_err(sqlite)?;
+    let mut map = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let key: Vec<u8> = row.try_get("session_id").map_err(sqlite)?;
+        let session = decode_session_key(&key)?;
+        let started_millis: i64 = row.try_get("started").map_err(sqlite)?;
+        let updated_millis: i64 = row.try_get("updated").map_err(sqlite)?;
+        let n: i64 = row.try_get("n").map_err(sqlite)?;
+        let has_session_created: bool = row.try_get("has_session").map_err(sqlite)?;
+        let parent = row
+            .try_get::<Option<Vec<u8>>, _>("parent_id")
+            .map_err(sqlite)?
+            .map(|raw| decode_session_key(&raw))
+            .transpose()?;
+        let project = row
+            .try_get::<Option<String>, _>("project_id")
+            .map_err(sqlite)?
+            .map(|raw| {
+                raw.parse().map_err(|error| {
+                    StoreError::SessionKeyData(format!("invalid project for {session}: {error}"))
+                })
+            })
+            .transpose()?;
+        map.insert(
+            session,
+            Entry {
+                started_millis,
+                updated_millis,
+                events: n.max(0) as u64,
+                has_session_created,
+                parent,
+                project,
+            },
+        );
+    }
+    Ok(map)
 }

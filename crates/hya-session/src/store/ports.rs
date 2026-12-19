@@ -2,8 +2,8 @@
 //! capabilities it needs. No SQL connection or transaction crosses this boundary.
 use super::{
     AgentEffortPreference, BundleClaim, BundleStateEntry, FileBlob, GuardedAppend,
-    ModelEffortPreference, Project, ProjectSummary, ReducerRegistry, SessionInfo, StoreError,
-    StoreHealth, TranscriptChange,
+    ModelEffortPreference, Project, ProjectSummary, ReducerRegistry, StoreError, StoreHealth,
+    TranscriptChange,
 };
 use async_trait::async_trait;
 use hya_domain::domain::{
@@ -84,6 +84,28 @@ pub trait SessionLineage: Send + Sync {
         None
     }
     async fn list_child_sessions(&self, parent: SessionId) -> Result<Vec<SessionId>, StoreError>;
+    /// Every descendant of `root` with its parent; a parent precedes its children.
+    async fn list_descendant_sessions(
+        &self,
+        root: SessionId,
+    ) -> Result<Vec<(SessionId, SessionId)>, StoreError> {
+        let mut tree = Vec::new();
+        let mut seen = std::collections::HashSet::from([root]);
+        let mut next = 0;
+        let mut parent = root;
+        loop {
+            for child in self.list_child_sessions(parent).await? {
+                if seen.insert(child) {
+                    tree.push((child, parent));
+                }
+            }
+            let Some(&(s, _)) = tree.get(next) else {
+                return Ok(tree);
+            };
+            parent = s;
+            next += 1;
+        }
+    }
 }
 
 /// Coordinate terminal events, subtree removal and resumption under the active owner.
@@ -290,7 +312,9 @@ pub trait EffortPreferences: Send + Sync {
 /// Discover sessions and changes visible to the bundle host.
 #[async_trait]
 pub trait HostIndex: Send + Sync {
-    async fn list_sessions(&self) -> Result<Vec<SessionInfo>, StoreError>;
+    /// Recorded working directories of sessions that are not archived,
+    /// including acknowledged writes. Must not fold transcripts.
+    async fn unarchived_workdirs(&self) -> Result<Vec<String>, StoreError>;
     async fn find_sessions_with_extension_event(
         &self,
         bundle: &str,

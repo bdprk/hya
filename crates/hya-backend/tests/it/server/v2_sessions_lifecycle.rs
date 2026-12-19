@@ -402,7 +402,7 @@ async fn shell_turn_without_bang_runner_leaves_archived_and_model_untouched() {
     assert_eq!(state.engine.replay(id).await.unwrap().len(), before_len);
 }
 
-async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact_message_id() {
+async fn shell_turn_keeps_session_agent_reports_failures_and_exact_message_id() {
     use hya_backend::tool::host_runtime::{NativeToolBeforeInput, NativeToolBeforeOutcome};
 
     struct VetoHook {
@@ -454,7 +454,7 @@ async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact
     let session = create_session(&app, &dir).await;
     let sid: SessionId = session.parse().unwrap();
 
-    // 0. ShellTurn.agent is honored: default session agent allows `bash`, while
+    // 0. ShellTurn.agent is ignored: the session agent `build` allows `bash`,
     // `hya-scout` denies `harness:tool/bash` in its resource view.
     let ok_default = ok_post(
         &app,
@@ -472,21 +472,46 @@ async fn shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact
         json!("FINISH_REASON_STOP"),
         "{ok_default}"
     );
-    let scout_denied = ok_post(
+    let as_scout = ok_post(
         &app,
         &format!("/v2/sessions/{session}/turns"),
         json!({"shell": {"command": "true", "agent": "hya-scout"}}),
     )
     .await;
     assert_eq!(
-        scout_denied["turn"]["state"],
-        json!("TURN_STATE_FAILED"),
-        "ShellTurn.agent=hya-scout must apply hya-scout resource policy: {scout_denied}"
+        as_scout["turn"]["state"],
+        json!("TURN_STATE_FINISHED"),
+        "ShellTurn.agent=hya-scout must not apply hya-scout's tool view: {as_scout}"
     );
     assert_eq!(
-        scout_denied["turn"]["finish"],
-        json!("FINISH_REASON_ERROR"),
-        "{scout_denied}"
+        as_scout["turn"]["finish"],
+        json!("FINISH_REASON_STOP"),
+        "{as_scout}"
+    );
+    let scout_msg: MessageId = as_scout["turn"]["id"].as_str().unwrap().parse().unwrap();
+    let events = state.engine.replay(sid).await.unwrap();
+    assert!(
+        events.iter().any(|e| matches!(
+            &e.event,
+            Event::MessageStarted { message, agent: None, .. } if *message == scout_msg
+        )),
+        "the shell turn records no agent"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e.event, Event::AgentSwitched { .. })),
+        "a shell turn never switches the session agent"
+    );
+    assert_eq!(
+        state
+            .engine
+            .read_projection(sid)
+            .await
+            .unwrap()
+            .session
+            .agent,
+        Some(AgentName::new("build"))
     );
 
     // 1. Tool execution error (hook drops required `command` field -> bash ToolError::Input) ->
@@ -1880,7 +1905,7 @@ async fn v2_sessions_lifecycle_suite_1() {
     session_archive_filters_inflight_unarchive_and_grpc_parity().await;
     shell_turn_without_a_bang_runner_names_direct_shell().await;
     shell_turn_without_bang_runner_leaves_archived_and_model_untouched().await;
-    shell_turn_reports_error_denied_vetoed_cancelled_honors_agent_and_exact_message_id().await;
+    shell_turn_keeps_session_agent_reports_failures_and_exact_message_id().await;
 }
 
 #[tokio::test]

@@ -148,6 +148,7 @@ resolved when the usage was recorded, not a provider invoice. See
 
 ### How editor sessions behave
 
+- **Streaming and replay.** Each assistant text or thought block has a stable `messageId` across streaming and `session/load`. Append chunks with the same ID to that block and display new blocks in arrival order so progress reports stay beside the relevant tool calls. User input and its attachments share one `messageId`.
 - **Unused chats leave zero clutter:** Opening the Agent panel without sending a message creates a temporary placeholder that disappears automatically when closed.
 - **Closing a tab is safe:** Closing an editor tab cancels any active turn and stops session-scoped stdio MCP servers, while leaving your background server and saved conversation intact.
 - **Concurrent prompts wait cleanly:** If you send a message from Zed while the same session is finishing a turn in your terminal, `hya acp` waits a moment and runs your prompt next in line.

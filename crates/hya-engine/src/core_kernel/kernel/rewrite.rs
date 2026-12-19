@@ -122,7 +122,11 @@ async fn run_rewrite(
                 break;
             }
             let next = cx.log.projection(cx.session).await?;
-            pressure = measure(&cx, &next, true, None).await?;
+            // An extension-state-only rewrite leaves the transcript, and so the
+            // measured pressure, as it was. Only a changed one makes usage stale.
+            if next.session.messages != proj.session.messages {
+                pressure = measure(&cx, &next, true, None).await?;
+            }
             reread = Some(next);
         }
     }
@@ -1233,5 +1237,63 @@ mod tests {
             assert!(!section.contains("oldest"));
             assert!(section.contains("earlier user messages omitted"));
         }
+    }
+
+    struct CountingTranscript(MemTranscript, std::sync::atomic::AtomicUsize);
+    impl crate::tool::rewrite::Transcript for CountingTranscript {
+        fn messages<'a>(
+            &'a self,
+            p: &'a Projection,
+        ) -> BoxFuture<'a, Result<Vec<Message>, ToolError>> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.messages(p)
+        }
+    }
+
+    struct StatusRewriter;
+    impl Rewriter for StatusRewriter {
+        fn before_round<'a>(
+            &'a self,
+            cx: RewriteCtx<'a>,
+        ) -> BoxFuture<'a, Result<bool, ToolError>> {
+            Box::pin(async move {
+                let status = Event::Extension {
+                    session: cx.session,
+                    bundle: "hya/compaction".into(),
+                    kind: "context_status".into(),
+                    payload: json!({"tokens": 1}),
+                };
+                cx.log.append(cx.session, vec![status]).await?;
+                Ok(true)
+            })
+        }
+        fn rewrite_now<'a>(&'a self, cx: RewriteCtx<'a>) -> BoxFuture<'a, Result<bool, ToolError>> {
+            self.before_round(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_extension_state_only_rewrite_does_not_rerender_the_transcript() {
+        let session = SessionId::new();
+        let log = MemLog(Mutex::new(Projection::default()));
+        let (_, a2) = seed_two_turns(session, &log);
+        let model = ModelRef::new("p/m");
+        let transcript = CountingTranscript(MemTranscript(model.clone()), Default::default());
+        let proj = log.snap();
+        let mut cache = RenderedTranscriptCache::default();
+        cache.update(
+            &AgentName::new(super::super::AGENT),
+            &proj,
+            &model,
+            &Default::default(),
+            None,
+        );
+        let cx = RewriteCtx {
+            window: Some(model_window(100_000, false)),
+            ..context(session, a2, &model, &proj, &log, &transcript)
+        };
+        let exts: [Arc<dyn Rewriter>; 1] = [Arc::new(StatusRewriter)];
+        assert!(before_round_cached(cx, &exts, &cache).await.unwrap());
+        assert_eq!(transcript.1.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }

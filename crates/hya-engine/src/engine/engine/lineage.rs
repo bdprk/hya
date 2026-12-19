@@ -15,6 +15,13 @@ impl SessionEngine {
     ) -> Result<Vec<SessionId>, CoreError> {
         Ok(self.store.list_child_sessions(parent).await?)
     }
+    /// Every descendant of `root` with its parent; a parent precedes its children.
+    pub async fn list_descendant_sessions(
+        &self,
+        root: SessionId,
+    ) -> Result<Vec<(SessionId, SessionId)>, CoreError> {
+        Ok(self.store.list_descendant_sessions(root).await?)
+    }
     pub(crate) async fn session_lineage(
         &self,
         session: SessionId,
@@ -90,13 +97,8 @@ impl SessionEngine {
     ) -> Result<hya_domain::domain::CostTotal, CoreError> {
         let mut cost = projection.session.cost;
         if let Some(root) = projection.session.id {
-            let mut visited = std::collections::HashSet::from([root]);
-            let mut children = self.store.list_child_sessions(root).await?;
-            while let Some(child) = children.pop() {
-                if visited.insert(child) {
-                    cost.merge(self.store.read_projection_shared(child).await?.session.cost);
-                    children.extend(self.store.list_child_sessions(child).await?);
-                }
+            for (child, _) in self.store.list_descendant_sessions(root).await? {
+                cost.merge(self.store.read_projection_core(child).await?.session.cost);
             }
         }
         Ok(cost)

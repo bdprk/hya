@@ -315,7 +315,7 @@ describe("projected busy flag", () => {
     expect(store.state.sessions[0]?.busy).not.toBe(true)
   })
 
-  test("visitor Bash uses host settings, while owners retain agent and model selection", async () => {
+  test("visitor Bash uses host settings, while owners retain model selection", async () => {
     const store = createAppStore(), model = { providerId: "demo", modelId: "small" }
     store.openSession({ id: "remote", agent: "hya-main", workdir: "/workspace", model })
     store.set("remote", true); store.set("remoteVisitor", true)
@@ -331,7 +331,7 @@ describe("projected busy flag", () => {
     expect(store.state.dividers.at(-1)?.text).toContain("room offline")
     store.set("remoteVisitor", false)
     await runner.submit("pwd", { shell: true })
-    expect(createShellTurn.mock.calls[1]).toEqual(["remote", "pwd", "hya-main", model])
+    expect(createShellTurn.mock.calls[1]).toEqual(["remote", "pwd", model])
   })
 
   test("a reopened busy session can be cancelled and follows the projection's busy flag", async () => {

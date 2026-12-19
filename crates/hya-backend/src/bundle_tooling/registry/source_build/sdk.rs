@@ -63,6 +63,10 @@ impl SdkLayout {
     }
 
     pub(super) fn read(root: &Path, target: &str) -> Result<Self> {
+        Ok(Self::read_version(root, target)?.0)
+    }
+
+    pub(super) fn read_version(root: &Path, target: &str) -> Result<(Self, String)> {
         let root = root.canonicalize()?;
         let info: serde_json::Value =
             serde_json::from_slice(&fs::read(inside(&root, "abi-manifest.json")?)?)?;
@@ -70,6 +74,10 @@ impl SdkLayout {
             info["target"] == target && info["abi_major"] == V3,
             "SDK manifest mismatch"
         );
+        let sdk_version = info["sdk_version"]
+            .as_str()
+            .context("missing SDK version")?
+            .to_owned();
         let layout = match info.get("sdk_layout") {
             None => Self::Legacy,
             Some(v) if v == 1 => Self::Legacy,
@@ -168,7 +176,7 @@ impl SdkLayout {
                 );
             }
         }
-        Ok(layout)
+        Ok((layout, sdk_version))
     }
 
     // A matching first line cannot rule out a second copy from another source.

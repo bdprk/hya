@@ -269,6 +269,21 @@ async fn project_scope_isolation_precedence_first_root_and_static_plugin() {
 }
 
 #[tokio::test]
+async fn retired_hashline_is_not_loaded_from_a_project() {
+    let _env = crate::environment::env_read_lock().await;
+    let state = temp_path("retired-state");
+    let root = temp_path("retired-root");
+    write_project_bundle(&root, "hashline", "hya/hashline", "HASHLINE");
+    write_project_bundle(&root, "alpha", "hya/alpha", "ALPHA");
+
+    let (h, _refresh) = project_harness(&state, &[&root]).await;
+    let scope = h.bind(&project(&[&root])).await;
+    assert!(scope.resolve_agent("alpha-agent").is_some());
+    assert!(scope.resolve_agent("hashline-agent").is_none());
+    assert!(!scope.project_bundle_dirs().contains_key("hya/hashline"));
+}
+
+#[tokio::test]
 async fn editing_evicting_and_zero_read_caching_stay_scoped() {
     let _env = crate::environment::env_read_lock().await;
     let state = temp_path("cache-state");

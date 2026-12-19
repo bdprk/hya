@@ -12,7 +12,7 @@ These tools live in the core runtime and are available even under `hya --bare` (
 | --- | --- | --- |
 | `read` | Allow *(inside Project)* | Paged UTF-8 file and directory reader (`path`, optional `offset` >= `1`, `limit`, 50 KiB page cap), image reader (`png`, `jpeg`, `gif`, `webp`), and URI scheme reader (`artifact://`, `skill://`, `local://`, `channel://`). |
 | `write` | Ask | Create or overwrite a file on disk, `local://<name>`, or a writable custom URI scheme. |
-| `edit` | Ask | Exact text replacement on an existing file (the optional `hya/hashline` bundle upgrades this to `LINE#HASH` anchor edits in full mode). |
+| `edit` | Ask | Exact text replacement on an existing file using `old` and `new`. |
 | `bash` | Ask *(alias `shell`)* | Run a shell command (`command`, optional `cwd`, `timeout`, `background`, `service`, `tty`, `notify`), enforcing output caps and `--time-budget` supervision. With `background: true` it starts a background job and returns at once. Use `service: true` to keep it running after headless exit. |
 | `job` | Allow; Ask for `input` | List, wait for, stop, or type into the session's background jobs (`op`: `list`, `wait`, `stop`, `input`; optional `ids`, `timeout`, `text`). `list` identifies services. |
 | `grep` | Allow | Bounded regex or literal search across permitted files (`pattern`, optional `path`, `glob`, `literal`, `ignoreCase`, `context` `0..=5`, `limit` `1..=200`). |
@@ -264,9 +264,9 @@ stops tools only on timeout, cancellation,
 
 With the `default` profile installed and `bundles.builtin.profile = "full"`, Native ABI v3 bundles extend and override the core toolset. Disable any bundle in `config.toml` under `bundles.builtin.disable` to remove its tools cleanly.
 
-### `hya/hashline` (`overrides: hya/bare`, optional)
+### `hya/hashline` (temporarily deprecated and disabled)
 
-No profile installs `hya/hashline`. Install it on its own with `hya bundle install hya/hashline -y`. It replaces core `read`, `write`, `edit`, and `grep` with content-hashed `LINE#HASH` anchors so edits never silently corrupt shifted lines. Disable `hya/hashline` to fall back to standard exact-string file tools:
+Large stale-anchor batches can exceed the turn deadline. This host does not load the override, even if an older copy is installed. Use the built-in file tools. On older hosts, disable the override explicitly:
 
 ```toml
 #:schema https://hya.ed-aisys.com/schema/v3/config.json
@@ -276,13 +276,6 @@ schema_version = 3
 profile = "full"
 disable = ["hya/hashline"]
 ```
-
-| Tool | Default permission | What it does |
-| --- | --- | --- |
-| `read` | Allow | Read UTF-8 text with `LINE#HASH` anchors (or `raw: true`), directories, images/PDFs, and custom URI schemes. |
-| `write` | Ask | Atomic file write (strips copied `LINE#HASH` prefixes when requested) and `local://` / custom URI writes. |
-| `edit` | Ask | Hashline-verified `replace`, `append`, `prepend`, or `replace_text` with stale-anchor recovery. |
-| `grep` | Allow | Regex or literal content search returning `LINE#HASH`-anchored matches. |
 
 ### `hya/coding-extras` (Search, Patching, Questions, LSP & Formatters)
 
@@ -382,7 +375,7 @@ Install any profile with `hya bundle install --profile <name> -y` (see [Profiles
 | `hya/provider-grok` | Native ABI v3 | xAI Grok provider codec (`grok`). |
 | `hya/openai-oauth` | Native ABI v3 | ChatGPT subscription OAuth provider and loopback sign-in flow (`chatgpt-plan`). |
 
-The first-party `hya/hashline` bundle is in the registry but in no profile. See [`hya/hashline`](#full-mode-tools-from-official-bundles) above.
+Historical `hya/hashline` releases remain in the registry, but the bundle is temporarily disabled.
 
 ---
 

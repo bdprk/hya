@@ -55,18 +55,20 @@ impl SessionStore {
         session: SessionId,
         registry: &ReducerRegistry,
     ) -> Result<Arc<Projection>, StoreError> {
-        if let Some(base) = self
+        if let Some(mut base) = self
             .projections
             .get_for_registry(session, registry.shared())
         {
             if let Some(queue) = &self.write_queue {
-                if let Some(verified) = queue.cached_base_async(session).await
+                // A second reference to the view would force a render to copy it.
+                drop(base);
+                if let Some(mut verified) = queue.cached_base_async(session).await
                     && verified.registry.id() == registry.id()
                 {
-                    return self.projections.render_async(session, &verified).await;
+                    return self.projections.render_async(session, &mut verified).await;
                 }
             } else {
-                return self.projections.render_async(session, &base).await;
+                return self.projections.render_async(session, &mut base).await;
             }
         }
         let reg = Arc::clone(registry.shared());

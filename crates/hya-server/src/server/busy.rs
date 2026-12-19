@@ -57,7 +57,7 @@ impl BusyIndex {
             idx.sessions.insert(
                 s,
                 Tracked {
-                    is_root: r.is_root,
+                    is_root: r.parent.is_none(),
                     project: r.project,
                     archived: r.archived,
                     created: true,
@@ -189,8 +189,9 @@ mod tests {
     fn bootstrapped_archive_order_survives_stale_notifications_and_service_leases() {
         let (s, p) = (SessionId::new(), ProjectId::new());
         let row = SessionPlacement {
-            is_root: true,
+            parent: None,
             project: Some(p),
+            workdir: "/w".into(),
             archived: true,
             archive_seq: EventSeq(4),
         };

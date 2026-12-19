@@ -84,13 +84,19 @@ async fn tree_replay_merges_persisted_and_queued_descendants()
         vec![root, child, grandchild]
     );
     assert!(queued.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+    let tree = vec![(child, root), (grandchild, child)];
+    assert_eq!(store.list_descendant_sessions(root).await?, tree);
+    let seqs = |envs: &[Envelope]| envs.iter().map(|env| env.seq).collect::<Vec<_>>();
+    assert_eq!(store.tree_event_seqs(root).await?, seqs(&queued));
     held.rollback().await?;
     let report = store.drain_for_exit(Duration::from_secs(5)).await;
     assert!(matches!(report, ExitDrainReport::Recovered { .. }));
+    assert_eq!(store.tree_event_seqs(root).await?, seqs(&queued));
     assert_eq!(
         serde_json::to_value(store.replay_tree(root).await?)?,
         serde_json::to_value(queued)?
     );
+    assert_eq!(store.list_descendant_sessions(root).await?, tree);
     drop(store);
     std::fs::remove_dir_all(dir)?;
     Ok(())
@@ -105,6 +111,10 @@ async fn replay_page_decodes_only_the_sql_interval() {
         store.append_event(session, &event).await.unwrap();
     }
     let all = store.replay(session).await.unwrap();
+    assert_eq!(
+        store.event_seqs(session).await.unwrap(),
+        all.iter().map(|env| env.seq).collect::<Vec<_>>()
+    );
     for (offset, limit) in [(0, 2), (2, 2), (4, 2), (5, 2), (2, 0)] {
         let since = if offset == 0 {
             0

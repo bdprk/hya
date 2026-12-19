@@ -13,8 +13,13 @@ fn read_only<T>() -> Result<T, StoreError> {
 
 #[async_trait]
 impl HostIndex for Journal {
-    async fn list_sessions(&self) -> Result<Vec<SessionInfo>, StoreError> {
-        Ok(self.session_rows(None))
+    async fn unarchived_workdirs(&self) -> Result<Vec<String>, StoreError> {
+        Ok(self
+            .placements()
+            .into_values()
+            .filter(|p| !p.archived)
+            .map(|p| p.workdir)
+            .collect())
     }
     async fn find_sessions_with_extension_event(
         &self,
@@ -185,7 +190,7 @@ impl SessionDirectory for Journal {
     }
     fn observe_session_placements(&self, _: &Arc<SessionPlacementObserver>) {}
     async fn session_placements(&self) -> Result<HashMap<SessionId, SessionPlacement>, StoreError> {
-        Ok(HashMap::new())
+        Ok(self.placements())
     }
 }
 

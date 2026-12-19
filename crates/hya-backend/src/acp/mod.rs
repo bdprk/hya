@@ -1874,7 +1874,10 @@ fn completed_compaction(id: CompactionId, message: Option<&pb::MessageInfo>) -> 
 
 /// A provider error is being retried: tell the editor why the turn waits.
 fn retry_notice(x: &pb::ExtensionEvent) -> Option<Notice> {
-    use hya_engine::core_kernel::kernel::round_retry::RoundRetry;
+    use hya_engine::core_kernel::kernel::round_retry::{BUNDLE, KIND, RoundRetry};
+    if x.bundle != BUNDLE || x.kind != KIND {
+        return None;
+    }
     let payload = serde_json::to_value(x.payload.as_ref()?).ok()?;
     let r = RoundRetry::parse(&x.bundle, &x.kind, &payload)?;
     let n = Notice::new(NoticeSeverity::Warning, r.summary());
@@ -2601,7 +2604,16 @@ impl Updates {
             .collect()
     }
     fn part(&mut self, mid: &str, user: bool, part: &pb::PartInfo) -> Option<SessionUpdate> {
-        let ch = |b: ContentBlock| ContentChunk::new(b).message_id(MessageId::new(mid));
+        // One Hya assistant message can span several model calls. Editors group
+        // chunks by messageId, so keep each part at its position among tools.
+        let ch = |b: ContentBlock| {
+            let id = if user {
+                MessageId::new(mid)
+            } else {
+                MessageId::new(format!("{mid}:{}", part.id))
+            };
+            ContentChunk::new(b).message_id(id)
+        };
         let mut delta = |id: &str, text: &str| {
             let p = self.1.entry(id.into()).or_default();
             let d = text.get(*p..).filter(|d| !d.is_empty())?;
@@ -3254,6 +3266,61 @@ mod tests {
                 "totalTokens": 39, "inputTokens": 3, "outputTokens": 9,
                 "thoughtTokens": 6, "cachedReadTokens": 12, "cachedWriteTokens": 15
             })
+        );
+    }
+
+    #[test]
+    fn assistant_chunks_keep_their_place_around_tools_on_stream_and_replay() {
+        use pb::part_info::Kind;
+        let part = |id: &str, kind| pb::PartInfo {
+            id: id.into(),
+            kind: Some(kind),
+        };
+        let text = |s: &str| Kind::Text(pb::TextPart { text: s.into() });
+        let mut msg = pb::MessageInfo {
+            id: "m".into(),
+            role: Role::Assistant as i32,
+            parts: vec![part("intro", text("Check"))],
+            ..Default::default()
+        };
+        let updates = || Updates("/w".into(), HashMap::new(), HashMap::new());
+        let mut live = updates();
+        let first = serde_json::to_value(live.message(&msg)).unwrap();
+        msg.parts[0] = part("intro", text("Checking"));
+        msg.parts.push(part(
+            "tool",
+            Kind::ToolCall(pb::ToolCallPart {
+                call_id: "call".into(),
+                tool: "read".into(),
+                state: pb::ToolExecutionState::Ok as i32,
+                ..Default::default()
+            }),
+        ));
+        msg.parts.push(part(
+            "thought",
+            Kind::Reasoning(pb::ReasoningPart {
+                text: "Verified".into(),
+                ..Default::default()
+            }),
+        ));
+        msg.parts.push(part("answer", text("Done")));
+        let rest = serde_json::to_value(live.message(&msg)).unwrap();
+        assert_eq!(rest[0]["content"]["text"], "ing");
+        assert_eq!(rest[0]["messageId"], first[0]["messageId"]);
+        assert_eq!(rest[1]["sessionUpdate"], "tool_call");
+        assert_eq!(rest[1]["toolCallId"], "call");
+        assert_eq!(rest[2]["sessionUpdate"], "agent_thought_chunk");
+        assert_eq!(rest[3]["sessionUpdate"], "agent_message_chunk");
+        let ids = [0, 2, 3].map(|i| rest[i]["messageId"].as_str().unwrap());
+        assert_eq!(HashSet::from(ids).len(), 3, "{rest}");
+        assert!(live.message(&msg).is_empty());
+
+        let replay = serde_json::to_value(updates().message(&msg)).unwrap();
+        assert_eq!(replay[0]["content"]["text"], "Checking");
+        assert_eq!(replay[0]["messageId"], ids[0]);
+        assert_eq!(
+            replay.as_array().unwrap()[1..],
+            rest.as_array().unwrap()[1..]
         );
     }
 

@@ -348,6 +348,17 @@ impl Entries {
         Some(target)
     }
 
+    /// Charge a cached entry's new size and trim to the budget.
+    fn recharge(&mut self, session: SessionId, old_bytes: usize, new_bytes: usize) {
+        self.bytes = self.bytes.saturating_sub(old_bytes) + new_bytes;
+        self.set_pinned_bytes(session, new_bytes);
+        let budget = self.budget;
+        self.trim_idle(budget);
+        if self.total_bytes() > budget {
+            self.request_spill(session, budget);
+        }
+    }
+
     fn set_pinned_bytes(&mut self, session: SessionId, bytes: usize) {
         if let Some(pin) = self.pins.get_mut(&session) {
             self.pinned_bytes = self.pinned_bytes - pin.bytes + bytes;
@@ -863,9 +874,9 @@ impl ProjectionCache {
                 )
             }
         };
-        let base = self.finish_materialization(session, view, oversized);
+        let mut base = self.finish_materialization(session, view, oversized);
         let last_seq = base.projection.last_seq;
-        let rendered = match self.render_async(session, &base).await {
+        let rendered = match self.render_async(session, &mut base).await {
             Ok(view) => view,
             Err(error) => {
                 tracing::debug!(%session, %error, "projection spill snapshot not rendered");
@@ -1134,18 +1145,34 @@ impl ProjectionCache {
                 pause();
             }
         }
-        let projection = Arc::new((*overlay).clone().materialize(base.projection));
-        let bytes = projection_size::projection_bytes(&projection);
-        let mut entries = self.entries();
-        let current = if oversized {
-            entries.oversized.get(&session)
-        } else {
-            entries.get(session).map(|entry| &*entry)
-        };
-        if current
+        let holds = |entries: &mut Entries, overlay: &Arc<cow::Overlay>| {
+            if oversized {
+                entries.oversized.get(&session)
+            } else {
+                entries.get(session).map(|entry| &*entry)
+            }
             .and_then(|entry| entry.overlay.as_ref())
-            .is_some_and(|current| Arc::ptr_eq(current, &overlay))
+            .is_some_and(|current| Arc::ptr_eq(current, overlay))
+        };
+        let mut entries = self.entries();
+        // When only the entry and this reader hold the view, move its rows
+        // under the lock instead of cloning the transcript outside it.
+        let materialized = if Arc::strong_count(&base.projection) == 2
+            && Arc::strong_count(&overlay) == 2
+            && holds(&mut entries, &overlay)
         {
+            None
+        } else {
+            drop(entries);
+            let base = std::mem::take(&mut base.projection);
+            let projection = Arc::new((*overlay).clone().materialize(base));
+            let bytes = projection_size::projection_bytes(&projection);
+            entries = self.entries();
+            Some((projection, bytes))
+        };
+        if holds(&mut entries, &overlay) {
+            drop(overlay);
+            drop(std::mem::take(&mut base.projection));
             let mut entry = if oversized {
                 let entry = entries
                     .oversized
@@ -1158,13 +1185,19 @@ impl ProjectionCache {
                     .remove(session, 1)
                     .unwrap_or_else(|| unreachable!("checked entry exists"))
             };
-            entry.overlay = None;
-            entry.projection = Arc::clone(&projection);
-            entry.view_bytes = bytes;
-            entry.charged_sidecar_bytes = entry.sidecar_bytes();
-            entry.bytes = bytes + entry.charged_sidecar_bytes;
+            if let Some((projection, bytes)) = materialized {
+                entry.overlay = None;
+                entry.projection = projection;
+                entry.view_bytes = bytes;
+                entry.charged_sidecar_bytes = entry.sidecar_bytes();
+                entry.bytes = bytes + entry.charged_sidecar_bytes;
+            } else {
+                entry.materialize();
+            }
             base.persisted_seq = entry.persisted_seq;
             base.unpersisted = entry.unpersisted;
+            base.projection = Arc::clone(&entry.projection);
+            base.bytes = Some(entry.view_bytes);
             if oversized {
                 entries.bytes += entry.bytes;
                 entries.set_pinned_bytes(session, entry.bytes);
@@ -1172,9 +1205,13 @@ impl ProjectionCache {
             } else {
                 entries.insert(session, entry);
             }
+        } else {
+            let Some((projection, bytes)) = materialized else {
+                unreachable!("the cache lock is held since the overlay check");
+            };
+            base.projection = projection;
+            base.bytes = Some(bytes);
         }
-        base.projection = projection;
-        base.bytes = Some(bytes);
         base
     }
 
@@ -1201,22 +1238,53 @@ impl ProjectionCache {
     pub(crate) async fn render_async(
         &self,
         session: SessionId,
-        base: &Base,
+        base: &mut Base,
     ) -> Result<Arc<Projection>, StoreError> {
         if base.rendered_clean {
             return Ok(Arc::clone(&base.projection));
         }
-        let Some(sidecar) = &base.sidecar else {
+        let Some(sidecar) = base.sidecar.clone() else {
             return Ok(Arc::clone(&base.projection));
         };
         let values = sidecar.snapshot_values_async().await?;
-        let mut view_proj = Projection::clone(&base.projection);
-        for (owner, value) in values {
-            view_proj.extensions.insert(owner, value);
+        {
+            let mut entries = self.entries();
+            // When only the entry and this reader hold the view, write the
+            // reducer values into it instead of cloning the transcript.
+            if let Some(entry) = entries.get(session)
+                && entry.overlay.is_none()
+                && Arc::ptr_eq(&entry.projection, &base.projection)
+                && entry
+                    .sidecar
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(&sidecar, current))
+                && Arc::strong_count(&base.projection) == 2
+                && Arc::weak_count(&base.projection) == 0
+            {
+                drop(std::mem::take(&mut entry.projection));
+                let view = Arc::get_mut(&mut base.projection)
+                    .unwrap_or_else(|| unreachable!("the entry held the only other reference"));
+                let old_extensions = projection_size::extensions_bytes(view);
+                view.extensions.extend(values);
+                let old_bytes = entry.bytes;
+                entry.view_bytes =
+                    entry.view_bytes + projection_size::extensions_bytes(view) - old_extensions;
+                entry.projection = Arc::clone(&base.projection);
+                entry.rendered_clean = true;
+                entry.charged_sidecar_bytes = entry.sidecar_bytes();
+                entry.bytes = entry.view_bytes + entry.charged_sidecar_bytes;
+                let new_bytes = entry.bytes;
+                base.rendered_clean = true;
+                base.bytes = Some(entry.view_bytes);
+                entries.recharge(session, old_bytes, new_bytes);
+                return Ok(Arc::clone(&base.projection));
+            }
         }
+        let mut view_proj = Projection::clone(&base.projection);
+        view_proj.extensions.extend(values);
         let view_bytes = projection_size::projection_bytes(&view_proj);
         let rendered = Arc::new(view_proj);
-        self.install_rendered(session, base, sidecar, &rendered, view_bytes);
+        self.install_rendered(session, base, &sidecar, &rendered, view_bytes);
         Ok(rendered)
     }
 
@@ -1247,13 +1315,7 @@ impl ProjectionCache {
             let new_bytes = entry.bytes;
             entries.retain_view(&old_view, old_view_bytes, 1);
             entries.reap_retained(1);
-            entries.bytes = entries.bytes.saturating_sub(old_bytes) + new_bytes;
-            entries.set_pinned_bytes(session, new_bytes);
-            let budget = entries.budget;
-            entries.trim_idle(budget);
-            if entries.total_bytes() > budget {
-                entries.request_spill(session, budget);
-            }
+            entries.recharge(session, old_bytes, new_bytes);
         }
     }
 

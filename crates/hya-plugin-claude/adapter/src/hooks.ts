@@ -74,9 +74,17 @@ export async function runClaudeHookCommand(hook: ClaudeHookCommand, payload: unk
   try { const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]); if (code !== 0) throw new Error(`Claude hook exited ${code}: ${stderr}`); return { stdout } } finally { clearTimeout(timer) }
 }
 
+// Parse the object that opens at the first "{", found with one string-aware brace scan.
 export function firstJsonObject(stdout: string): Record<string, unknown> | undefined {
   const start = stdout.indexOf("{"); if (start < 0) return undefined
-  for (let end = stdout.lastIndexOf("}"); end > start; end = stdout.lastIndexOf("}", end - 1)) { try { const v: unknown = JSON.parse(stdout.slice(start, end + 1)); return isRecord(v) ? v : undefined } catch {} }
+  let depth = 0, inString = false
+  for (let i = start; i < stdout.length; i++) {
+    const c = stdout[i]
+    if (inString) { if (c === "\\") i++; else if (c === '"') inString = false }
+    else if (c === '"') inString = true
+    else if (c === "{") depth++
+    else if (c === "}" && --depth === 0) { try { const v: unknown = JSON.parse(stdout.slice(start, i + 1)); return isRecord(v) ? v : undefined } catch { return undefined } }
+  }
 }
 
 export function toolDecisionFromClaudeStdout(stdout: string): { readonly outcome: "continue" } | { readonly outcome: "veto"; readonly reason: string } | undefined {

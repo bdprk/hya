@@ -272,7 +272,11 @@ pub(crate) fn projection_bytes(projection: &Projection) -> usize {
             .iter()
             .map(|(path, file)| path.capacity() + file.path.capacity())
             .sum::<usize>()
-        + btree_storage::<String, Value>(projection.extensions.len())
+        + extensions_bytes(projection)
+}
+
+pub(super) fn extensions_bytes(projection: &Projection) -> usize {
+    btree_storage::<String, Value>(projection.extensions.len())
         + projection
             .extensions
             .iter()

@@ -5,7 +5,7 @@ use crate::core_kernel::CoreError;
 use crate::storage::UsageReader;
 use futures::future::BoxFuture;
 use hya_domain::domain::{
-    AgentName, Event, ModelRef, OutputSplit, SessionId, SessionUsage, UsagePurpose, UsageTotals,
+    AgentName, ModelRef, OutputSplit, SessionId, SessionUsage, UsagePurpose, UsageTotals,
 };
 pub use hya_runtime_catalog::bundle_apis::*;
 use serde::{Deserialize, Serialize};
@@ -112,7 +112,7 @@ pub async fn session_usage_report(
     if scope == UsageScope::Root {
         let mut seen = BTreeSet::from([session]);
         for _ in 0..MAX_USAGE_REPORT_SESSIONS {
-            match store.read_projection_shared(root).await?.session.parent {
+            match store.read_projection_core(root).await?.session.parent {
                 Some(p) if seen.insert(p) => root = p,
                 _ => break,
             }
@@ -120,15 +120,8 @@ pub async fn session_usage_report(
     }
     let mut children: HashMap<SessionId, Vec<SessionId>> = HashMap::new();
     if scope != UsageScope::Session {
-        for env in store.replay_tree(root).await? {
-            if let Event::SessionCreated {
-                session: s,
-                parent: Some(p),
-                ..
-            } = env.event
-            {
-                children.entry(p).or_default().push(s);
-            }
+        for (s, p) in store.list_descendant_sessions(root).await? {
+            children.entry(p).or_default().push(s);
         }
     }
     let mut q = VecDeque::from([root]);
@@ -139,7 +132,7 @@ pub async fn session_usage_report(
             truncated = true;
             break;
         }
-        let proj = store.read_projection_shared(cur).await?;
+        let proj = store.read_projection_core(cur).await?;
         let st = &proj.session;
         for &c in children.get(&cur).into_iter().flatten() {
             if seen.insert(c) {

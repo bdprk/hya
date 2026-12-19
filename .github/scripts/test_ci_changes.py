@@ -331,10 +331,12 @@ class CiGateScriptTests(unittest.TestCase):
         drop_outputs: tuple[str, ...] = (),
     ) -> dict[str, object]:
         outputs = {"rust": rust, "frontend": frontend, "build_bin": build_bin, "tui": tui, "docs": docs, "abi_v3": abi_v3}
+        outputs["sdk_change"] = "unchanged"
         for key in drop_outputs:
             outputs.pop(key, None)
         res = {
             "changes": "success",
+            "sdk-compatibility": "success",
             "darwin-lint": "skipped",
             "build-bin": "skipped",
             "frontend": "skipped",
@@ -366,6 +368,17 @@ class CiGateScriptTests(unittest.TestCase):
         rc, err = self.run_gate(self.make_needs(tui=""))
         self.assertNotEqual(rc, 0)
         self.assertIn("missing or non-boolean", err)
+
+    def test_requires_sdk_result_even_on_the_first_major(self) -> None:
+        for status in ('failure', 'skipped', 'cancelled', None):
+            needs = self.make_needs()
+            needs['changes']['outputs']['sdk_change'] = 'major'
+            if status is None:
+                del needs['sdk-compatibility']
+            else:
+                needs['sdk-compatibility']['result'] = status
+            self.assertNotEqual(self.run_gate(needs)[0], 0)
+        self.assertNotEqual(self.run_gate(self.make_needs(drop_outputs=('sdk_change',)))[0], 0)
 
     def test_rejects_inconsistent_scope_outputs(self) -> None:
         rc, err = self.run_gate(self.make_needs(rust="true", build_bin="true", tui="false", results={"darwin-lint": "success", "build-bin": "success"}))
@@ -592,6 +605,15 @@ class WorkflowTests(unittest.TestCase):
                     self.assertLess(len(run_block), 10000, f"{wf_path.name}:{job_name}:step[{idx}] too long")
         self.assertGreater(checked, 10)
 
+    def test_sdk_tools_ship_the_release_host_checked_by_conformance(self) -> None:
+        sdk = job_block(repo_text(".github/workflows/release.yml"), "sdk-build")
+        build = sdk.index("cargo build --release --locked -p hya-backend --bin hya")
+        verify = sdk.index("target/release/hya bundle verify --conformance")
+        stage = sdk.index("cp target/debug/xtask target/release/hya tools/")
+        self.assertLess(build, verify)
+        self.assertLess(verify, stage)
+        self.assertLess(stage, sdk.index('tar -czf "dist/hya-sdk-tools-'))
+
     def test_release_and_install_smoke_yaml_and_architecture(self) -> None:
         if yaml is None:
             self.skipTest("PyYAML not installed")
@@ -610,11 +632,16 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(delete_calls, ['f"releases/{my_draft_id}"'])
 
         jobs = release_doc["jobs"]
-        self.assertEqual(list(jobs.keys()), ["fast-release", "await-donor", "plan", "build", "fallback-release"])
+        self.assertEqual(
+            list(jobs.keys()),
+            ["fast-release", "await-donor", "plan", "build", "fallback-release", "sdk-build", "sdk-publish"],
+        )
+        self.assertIn('      - "sdk-v[0-9]*.[0-9]*.[0-9]*"\n', release_text)
         expected_pub_conc = {"group": "release-publish", "cancel-in-progress": False, "queue": "max"}
         fast = jobs["fast-release"]
         self.assertEqual(fast["concurrency"], expected_pub_conc)
         self.assertEqual(set(fast["outputs"].keys()), {"published", "active_donor", "version"})
+        self.assertIn("startsWith(github.ref_name, 'v')", fast["if"])
         self.assertLess(len(fast["steps"][0]["run"]), 4500)
 
         await_job = jobs["await-donor"]
@@ -625,11 +652,18 @@ class WorkflowTests(unittest.TestCase):
         build = jobs["build"]
         fallback = jobs["fallback-release"]
         self.assertEqual(fallback["concurrency"], expected_pub_conc)
+        self.assertEqual(jobs["sdk-publish"]["concurrency"], expected_pub_conc)
         self.assertEqual(fallback["needs"], ["fast-release", "await-donor", "build"])
+        build_text = job_block(release_text, "build")
+        self.assertNotIn("package-abi-v3-sdk", build_text)
+        self.assertNotIn("hya-abi-v3-sdk", build_text)
+        self.assertIn("ABI-SDK-SHA256SUMS-$TARGET", build_text)
+        self.assertIn('"./abi-manifest-$TARGET.json"', build_text)
 
         def eval_expr(expr: str, ctx: dict[str, Any]) -> bool:
             py = expr.replace("&&", " and ").replace("||", " or ")
             py = re.sub(r"!(?!=)", " not ", py)
+            py = re.sub(r"startsWith\(github\.ref_name,\s*'([^']+)'\)", lambda m: f"ctx['ref_name'].startswith('{m.group(1)}')", py)
             py = re.sub(r"needs\.([a-z-]+)\.outputs\.([a-z_]+)", lambda m: f"ctx['needs']['{m.group(1)}']['outputs'].get('{m.group(2)}', '')", py)
             py = re.sub(r"needs\.([a-z-]+)\.result", lambda m: f"ctx['needs']['{m.group(1)}']['result']", py)
             py = py.replace("github.ref_type", "ctx['ref_type']")
@@ -637,6 +671,7 @@ class WorkflowTests(unittest.TestCase):
 
         base_ctx = {
             "ref_type": "tag",
+            "ref_name": "v0.64.0",
             "cancelled": False,
             "needs": {
                 "fast-release": {"result": "success", "outputs": {"published": "true", "active_donor": "false"}},
@@ -645,9 +680,18 @@ class WorkflowTests(unittest.TestCase):
                 "build": {"result": "skipped", "outputs": {}},
             },
         }
+        self.assertTrue(eval_expr(fast["if"], base_ctx))
         self.assertFalse(eval_expr(await_job["if"], base_ctx))
         self.assertFalse(eval_expr(build["if"], base_ctx))
         self.assertFalse(eval_expr(fallback["if"], base_ctx))
+
+        # SDK tag pushes must skip every host job.
+        sdk_ctx = {**base_ctx, "ref_name": "sdk-v1.0.0"}
+        self.assertFalse(eval_expr(fast["if"], sdk_ctx))
+        self.assertFalse(eval_expr(await_job["if"], sdk_ctx))
+        self.assertFalse(eval_expr(build["if"], sdk_ctx))
+        self.assertFalse(eval_expr(fallback["if"], sdk_ctx))
+        self.assertIn("github.ref_type != 'tag'", jobs["plan"]["if"])
 
         ctx_miss = {**base_ctx, "needs": {**base_ctx["needs"], "fast-release": {"result": "success", "outputs": {"published": "false", "active_donor": "false"}}}}
         self.assertFalse(eval_expr(await_job["if"], ctx_miss))
@@ -920,16 +964,6 @@ class ReleaseCiTests(unittest.TestCase):
         return (json.dumps(bundle) + "\n").encode("utf-8")
 
     @staticmethod
-    def _make_sdk_targz(target: str, abi_major: Any = 3) -> bytes:
-        buf = io.BytesIO()
-        payload = json.dumps({"target": target, "abi_major": abi_major, "sdk_version": "0.1.0"}).encode("utf-8")
-        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-            ti = tarfile.TarInfo("abi-manifest.json")
-            ti.size = len(payload)
-            tf.addfile(ti, io.BytesIO(payload))
-        return buf.getvalue()
-
-    @staticmethod
     def _make_standalone_manifest(target: str, abi_version: str = "3.2.0", **overrides: Any) -> bytes:
         doc: dict[str, Any] = {
             "target": target,
@@ -947,7 +981,6 @@ class ReleaseCiTests(unittest.TestCase):
         *,
         version: str,
         abi_version: str,
-        sdk_version: str,
         tree_sha: str,
         wf_sha256: str,
         script_sha256: str,
@@ -958,15 +991,12 @@ class ReleaseCiTests(unittest.TestCase):
         for t in release_ci.TARGETS:
             arch_name = f"hya-{version}-{t}.tar.xz"
             kit_name = f"hya-abi-v3-kit-{abi_version}-{t}.tar.gz"
-            sdk_name = f"hya-abi-v3-sdk-{sdk_version}-{t}.tar.gz"
             man_name = f"abi-manifest-{t}.json"
             arch_b = f"arch-{version}-{t}".encode()
             kit_b = f"kit-{abi_version}-{t}".encode()
-            sdk_b = self._make_sdk_targz(t)
             man_b = self._make_standalone_manifest(t, abi_version)
             sha_txt = f"{hashlib.sha256(arch_b).hexdigest()}  ./{arch_name}\n{hashlib.sha256(kit_b).hexdigest()}  ./{kit_name}\n"
             abi_txt = (
-                f"{hashlib.sha256(sdk_b).hexdigest()}  ./{sdk_name}\n"
                 f"{hashlib.sha256(kit_b).hexdigest()}  ./{kit_name}\n"
                 f"{hashlib.sha256(man_b).hexdigest()}  ./{man_name}\n"
             )
@@ -982,7 +1012,6 @@ class ReleaseCiTests(unittest.TestCase):
             with zipfile.ZipFile(buf, "w") as zf:
                 zf.writestr(arch_name, arch_b)
                 zf.writestr(kit_name, kit_b)
-                zf.writestr(sdk_name, sdk_b)
                 zf.writestr(man_name, man_b)
                 zf.writestr(f"release-manifest-{t}.json", json.dumps({
                     "schema_version": 1,
@@ -1173,29 +1202,26 @@ class ReleaseCiTests(unittest.TestCase):
 
     def test_verify_target_abi_manifests(self) -> None:
         target = "x86_64-unknown-linux-gnu"
-        sdk = self._make_sdk_targz(target)
         ok, reason = release_ci.verify_target_abi_manifests(
             target=target,
             standalone_bytes=self._make_standalone_manifest(target),
-            sdk_tar_gz_bytes=sdk,
             abi_version="3.2.0",
-            sdk_version="0.1.0",
         )
         self.assertTrue(ok, reason)
 
-        # Catches transposed target, leaked hya_version, bool/wrong abi_major, empty interfaces, mismatched SDK target.
-        for bad_standalone, bad_sdk, desc in (
-            (self._make_standalone_manifest("aarch64-apple-darwin"), sdk, "transposed standalone target"),
-            (self._make_standalone_manifest(target, hya_version="0.64.0"), sdk, "leaked hya_version"),
-            (self._make_standalone_manifest(target, abi_major=True), sdk, "bool abi_major"),
-            (self._make_standalone_manifest(target, abi_semver="3.1.0"), sdk, "wrong abi_semver"),
-            (self._make_standalone_manifest(target, interfaces={}), sdk, "empty interfaces"),
-            (self._make_standalone_manifest(target, interface_table=[]), sdk, "empty interface_table"),
-            (self._make_standalone_manifest(target), self._make_sdk_targz("aarch64-apple-darwin"), "transposed SDK target"),
+        # Catches transposed target, leaked hya_version, bool/wrong abi_major, and malformed tables.
+        for bad_standalone, desc in (
+            (self._make_standalone_manifest("aarch64-apple-darwin"), "transposed standalone target"),
+            (self._make_standalone_manifest(target, hya_version="0.64.0"), "leaked hya_version"),
+            (self._make_standalone_manifest(target, abi_major=True), "bool abi_major"),
+            (self._make_standalone_manifest(target, abi_semver="3.1.0"), "wrong abi_semver"),
+            (self._make_standalone_manifest(target, interfaces={}), "empty interfaces"),
+            (self._make_standalone_manifest(target, revisions={}), "empty revisions"),
+            (self._make_standalone_manifest(target, interface_table=[]), "empty interface_table"),
         ):
             with self.subTest(desc=desc):
                 ok, _ = release_ci.verify_target_abi_manifests(
-                    target=target, standalone_bytes=bad_standalone, sdk_tar_gz_bytes=bad_sdk, abi_version="3.2.0", sdk_version="0.1.0"
+                    target=target, standalone_bytes=bad_standalone, abi_version="3.2.0"
                 )
                 self.assertFalse(ok, desc)
 
@@ -1238,7 +1264,6 @@ class ReleaseCiTests(unittest.TestCase):
             f"contents/versions.toml?ref={sha}": 'version = "0.64.0"\nabi_version = "3.2.0"\nminimum_backend_version = "0.60.0"\n',
             f"contents/Cargo.toml?ref={sha}": '[workspace.package]\nversion = "0.64.0"\n',
             f"contents/crates/hya-backend/Cargo.toml?ref={sha}": "[package]\nversion.workspace = true\n",
-            f"contents/crates/hya-bundle-sdk/Cargo.toml?ref={sha}": '[package]\nversion = "0.1.0"\n',
             f"contents/packages/hya-tui/frontend-version.ts?ref={sha}": 'export const frontendVersion = "0.64.0";\nexport const minimumBackendVersion = "0.60.0";\n',
             f"contents/CHANGELOG.md?ref={sha}": "# 0.64.0\n\n- Changes.\n",
             f"contents/.github/workflows/release.yml?ref={sha}": wf_bytes,
@@ -1256,13 +1281,15 @@ class ReleaseCiTests(unittest.TestCase):
                 kv = dict(line.split("=", 1) for line in gh_env.read_text().splitlines() if "=" in line)
                 self.assertEqual(kv["VERSION"], "0.64.0")
                 self.assertEqual(kv["ABI_VERSION"], "3.2.0")
-                self.assertEqual(kv["SDK_VERSION"], "0.1.0")
+                self.assertNotIn("SDK_VERSION", kv)
                 self.assertEqual(kv["TAG_TREE_SHA"], tree)
                 self.assertEqual(kv["TAG_WORKFLOW_SHA256"], hashlib.sha256(wf_bytes).hexdigest())
                 self.assertEqual(kv["TAG_SCRIPT_SHA256"], self.script_sha256)
                 self.assertIn("--version 0.64.0", pathlib.Path("RELEASE_NOTES.md").read_text())
                 # Confirm cmd_validate makes 0 release_ci.py downloads and 0 ci-gate calls!
                 self.assertFalse(any("release_ci.py" in g or "ci.yml" in g or "check-runs" in g for g in client.gets))
+                # Host validation is decoupled from the SDK crate version.
+                self.assertFalse(any("hya-bundle-sdk" in g for g in client.gets))
             finally:
                 os.chdir(orig)
 
@@ -1302,7 +1329,7 @@ class ReleaseCiTests(unittest.TestCase):
         wf_bytes = b"name: release\n"
         wf_sha256 = hashlib.sha256(wf_bytes).hexdigest()
         zips = self._make_donor_zips(
-            version="0.64.0", abi_version="3.2.0", sdk_version="0.1.0",
+            version="0.64.0", abi_version="3.2.0",
             tree_sha=tree_sha, wf_sha256=wf_sha256, script_sha256=self.script_sha256,
             event_name="pull_request", pr_base_sha=pr_base_built,
         )
@@ -1377,7 +1404,6 @@ class ReleaseCiTests(unittest.TestCase):
                     "GITHUB_OUTPUT": str(gh_out),
                     "VERSION": "0.64.0",
                     "ABI_VERSION": "3.2.0",
-                    "SDK_VERSION": "0.1.0",
                     "TAG_TREE_SHA": tree_sha,
                     "TAG_WORKFLOW_SHA256": wf_sha256,
                     "TAG_SCRIPT_SHA256": self.script_sha256,
@@ -1412,7 +1438,6 @@ class ReleaseCiTests(unittest.TestCase):
                     "GITHUB_OUTPUT": str(gh_out),
                     "VERSION": "0.64.0",
                     "ABI_VERSION": "3.2.0",
-                    "SDK_VERSION": "0.1.0",
                     "TAG_TREE_SHA": tree_sha,
                     "TAG_WORKFLOW_SHA256": wf_sha256,
                     "TAG_SCRIPT_SHA256": self.script_sha256,
@@ -1442,7 +1467,7 @@ class ReleaseCiTests(unittest.TestCase):
                 os.chdir(tmp)
                 try:
                     out_json = pathlib.Path(tmp) / "donor.json"
-                    env = {"GITHUB_SHA": tag_sha, "GITHUB_RUN_ID": "99999", "VERSION": "0.64.0", "ABI_VERSION": "3.2.0", "SDK_VERSION": "0.1.0", "TAG_TREE_SHA": tree_sha, "TAG_WORKFLOW_SHA256": wf_sha256, "TAG_SCRIPT_SHA256": self.script_sha256}
+                    env = {"GITHUB_SHA": tag_sha, "GITHUB_RUN_ID": "99999", "VERSION": "0.64.0", "ABI_VERSION": "3.2.0", "TAG_TREE_SHA": tree_sha, "TAG_WORKFLOW_SHA256": wf_sha256, "TAG_SCRIPT_SHA256": self.script_sha256}
                     with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(release_ci, "client_from_env", return_value=c_bad):
                         self.assertEqual(release_ci.main(["donor-acquire", str(out_json), "--max-wait-seconds", "0"]), 0)
                     self.assertFalse(out_json.exists(), desc)
@@ -1466,7 +1491,7 @@ class ReleaseCiTests(unittest.TestCase):
             try:
                 out_json, gh_out = pathlib.Path(tmp) / "donor.json", pathlib.Path(tmp) / "gh.out"
                 gh_out.write_text("", encoding="utf-8")
-                env = {"GITHUB_SHA": tag_sha, "GITHUB_RUN_ID": "99999", "GITHUB_OUTPUT": str(gh_out), "VERSION": "0.64.0", "ABI_VERSION": "3.2.0", "SDK_VERSION": "0.1.0", "TAG_TREE_SHA": tree_sha, "TAG_WORKFLOW_SHA256": wf_sha256, "TAG_SCRIPT_SHA256": self.script_sha256}
+                env = {"GITHUB_SHA": tag_sha, "GITHUB_RUN_ID": "99999", "GITHUB_OUTPUT": str(gh_out), "VERSION": "0.64.0", "ABI_VERSION": "3.2.0", "TAG_TREE_SHA": tree_sha, "TAG_WORKFLOW_SHA256": wf_sha256, "TAG_SCRIPT_SHA256": self.script_sha256}
                 with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(release_ci, "client_from_env", return_value=c_act):
                     self.assertEqual(release_ci.main(["donor-acquire", str(out_json), "--max-wait-seconds", "0"]), 0)
                 kv = dict(line.split("=", 1) for line in gh_out.read_text().splitlines() if "=" in line)
@@ -1476,8 +1501,8 @@ class ReleaseCiTests(unittest.TestCase):
 
     def test_publish_fresh_atomic_noop_promotion_immutability_and_422_race(self) -> None:
         sha = "a" * 40
-        version, abi_v, sdk_v = "0.64.0", "3.2.0", "0.1.0"
-        data_files, sig_pairs = release_ci.expected_asset_groups(version, abi_v, sdk_v)
+        version, abi_v = "0.64.0", "3.2.0"
+        data_files, sig_pairs = release_ci.expected_asset_groups(version, abi_v)
 
         with tempfile.TemporaryDirectory() as tmp:
             t = pathlib.Path(tmp)
@@ -1488,13 +1513,13 @@ class ReleaseCiTests(unittest.TestCase):
 
             artifacts = t / "artifacts"
             for name, payload in self._make_donor_zips(
-                version=version, abi_version=abi_v, sdk_version=sdk_v, tree_sha=sha,
+                version=version, abi_version=abi_v, tree_sha=sha,
                 wf_sha256="b" * 64, script_sha256=self.script_sha256, event_name="push",
             ).items():
                 release_ci.safe_extract_zip(payload, str(artifacts / name))
 
             def assemble() -> None:
-                release_ci.assemble_dist_from_artifacts(str(artifacts), str(dist), version, abi_v, sdk_v)
+                release_ci.assemble_dist_from_artifacts(str(artifacts), str(dist), version, abi_v)
 
             target = release_ci.TARGETS[0]
             source = artifacts / f"release-assets-{target}" / f"release-manifest-{target}.json"
@@ -1512,6 +1537,12 @@ class ReleaseCiTests(unittest.TestCase):
             checksums = (dist / "SHA256SUMS").read_text().splitlines()
             self.assertEqual(len(checksums), 7)
             self.assertIn(f"{release_ci.sha256_file(str(manifest))}  ./release-manifest.json", checksums)
+            abi_checksums = (dist / "ABI-SDK-SHA256SUMS").read_text().splitlines()
+            self.assertEqual(len(abi_checksums), 6)
+            self.assertTrue(any("hya-abi-v3-kit-" in line for line in abi_checksums))
+            self.assertTrue(any("abi-manifest-" in line for line in abi_checksums))
+            self.assertFalse(any("hya-abi-v3-sdk-" in line for line in abi_checksums))
+            self.assertFalse(any(p.name.startswith("hya-abi-v3-sdk-") for p in dist.iterdir()))
 
             # Exercise the actual signing target selection without contacting Sigstore.
             bundles = {name: self._sign_bundle((dist / name).read_bytes()) for _, name in sig_pairs}
@@ -1521,10 +1552,10 @@ class ReleaseCiTests(unittest.TestCase):
                 pathlib.Path(cmd[-2]).write_bytes(bundles[pathlib.Path(cmd[-1]).name])
                 return subprocess.CompletedProcess(cmd, 0)
 
-            versions = {"VERSION": version, "ABI_VERSION": abi_v, "SDK_VERSION": sdk_v}
+            versions = {"VERSION": version, "ABI_VERSION": abi_v}
             with mock.patch.dict(os.environ, versions), mock.patch.object(subprocess, "run", side_effect=sign):
                 self.assertEqual(release_ci.main(["sign", "--signing-config", "unused", "--dist-dir", str(dist)]), 0)
-            self.assertEqual(len(list(dist.glob("*.sigstore.json"))), 8)
+            self.assertEqual(len(list(dist.glob("*.sigstore.json"))), 5)
 
             # In-memory GitHub release store.
             store: dict[str, Any] = {
@@ -1600,9 +1631,11 @@ class ReleaseCiTests(unittest.TestCase):
                     rid = int(key.split("/", 1)[1])
                     if payload.get("draft") is False:
                         assets = [asset["name"] for asset in store["releases"][rid]["assets"]]
-                        self.assertEqual(len(assets), 23)
+                        self.assertEqual(len(assets), 17)
                         self.assertIn("release-manifest.json", assets)
                         self.assertIn("release-manifest.json.sigstore.json", assets)
+                        self.assertIn("ABI-SDK-SHA256SUMS", assets)
+                        self.assertFalse(any("hya-abi-v3-sdk-" in a for a in assets))
                     if store["force_422_race"]:
                         store["force_422_race"] = False
                         raise release_ci.GitHubAPIError("already_exists", status_code=422)
@@ -1624,7 +1657,6 @@ class ReleaseCiTests(unittest.TestCase):
                 "GITHUB_SHA": sha,
                 "VERSION": version,
                 "ABI_VERSION": abi_v,
-                "SDK_VERSION": sdk_v,
                 "HYA_SIGSTORE_CA_BUNDLE": str(self.ca_pem),
                 "RELEASE_CI_SKIP_COSIGN_VERIFY": "1",
             }

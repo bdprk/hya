@@ -2404,6 +2404,17 @@ fn validate_prepared_content_digests(b: &Bundle, streamed: Option<&StreamedDiges
 mod tests {
     use super::*;
     #[test]
+    fn retired_hashline_cannot_override_core_file_tools() {
+        let overrides = installed::BundleProfileOverrides {
+            enabled: ["hya/hashline".into()].into(),
+            ..Default::default()
+        };
+        assert!(!overrides.allows("default", "hya/hashline", None));
+        assert!(!overrides.allows("hashline", "hya/hashline", Some("hashline")));
+        assert!(overrides.allows("default", "hya/coding-extras", None));
+    }
+
+    #[test]
     fn cli_validation_and_native_library_paths() {
         let (dir, upper) = (Path::new("/tmp/native-cache"), "ABCDEF0123456789".repeat(4));
         assert_eq!(

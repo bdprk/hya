@@ -87,7 +87,9 @@ or removing a crate, update its role, the crate map and affected tests together.
   `HYA_BIN=target/debug/hya bun packages/hya-tui-web/src/main.ts --port 7681 -- bun packages/hya-tui/src/main.ts --dir "$PWD"`.
   Put UI tests in `packages/hya-tui/test` (`testRender`); real-PTY specs in
   `packages/hya-tui-web/e2e` only for terminal, daemon, transport, or bundle seams.
-- Do not bump versions or edit `CHANGELOG.md` unless the user asks for a
+- For SDK changes, bump the SDK version and its mirror and prepend a
+  `sdk/CHANGELOG.md` entry per `docs/developers/contributing.md#sdk-releases`.
+  Do not bump host versions or edit root `CHANGELOG.md` unless the user asks for a
   release; then follow `docs/developers/contributing.md#releasing`.
 
 ## Review

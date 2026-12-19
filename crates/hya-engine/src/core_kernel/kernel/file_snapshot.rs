@@ -625,7 +625,7 @@ mod tests {
             .unwrap();
         known.extend(stamps.into_iter().map(|s| (s.path.clone(), s)));
         assert_eq!(
-            crate::core_kernel::kernel::file_stamp::external_changes(&known).await,
+            crate::core_kernel::kernel::file_stamp::external_changes(&known),
             vec![]
         );
         let Some(Event::FilesChanged { files, .. }) = event else {
@@ -682,7 +682,7 @@ mod tests {
                 .unwrap();
             known.extend(stamps.into_iter().map(|s| (s.path.clone(), s)));
             assert_eq!(
-                crate::core_kernel::kernel::file_stamp::external_changes(&known).await,
+                crate::core_kernel::kernel::file_stamp::external_changes(&known),
                 vec![]
             );
             let Some(Event::FilesChanged { files, .. }) = event else {

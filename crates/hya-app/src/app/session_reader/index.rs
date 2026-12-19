@@ -8,7 +8,7 @@ use crate::{engine::TurnBinding, provider::ReasoningEffort};
 use hashlink::LinkedHashMap;
 use hya_api::v2 as pb;
 use hya_domain::domain::{ProjectId, Projection, SessionId};
-use hya_session::store::SessionInfo;
+use hya_session::store::{SessionInfo, SessionPlacement};
 
 fn rlock<T>(m: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     m.read().unwrap_or_else(PoisonError::into_inner)
@@ -78,6 +78,7 @@ impl SessionParents {
 }
 
 pub type ScannedRow = (SessionInfo, Arc<Projection>);
+pub type PlacedRow = (SessionInfo, Option<SessionPlacement>);
 
 const MAX_CACHED_SESSIONS: usize = 512;
 const MAX_CACHED_ROOT_META: usize = 256;

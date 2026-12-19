@@ -1730,18 +1730,11 @@ pub(crate) async fn cmd_server_action(
                 "no server log file found at {} (start the daemon with `hya server start`)",
                 path.display()
             );
-            let text = std::fs::read_to_string(&path)?;
-            let all: Vec<&str> = text.lines().collect();
-            let mut out = String::new();
-            for l in &all[all.len().saturating_sub(lines)..] {
-                out.push_str(l);
-                out.push('\n');
-            }
-            crate::cli_io::write_stdout_ok(out.as_bytes(), "write server log output")?;
+            let (out, mut pos) = tail_lines(&mut std::fs::File::open(&path)?, lines)?;
+            crate::cli_io::write_stdout_ok(&out, "write server log output")?;
             if !follow {
                 return Ok(());
             }
-            let mut pos = std::fs::metadata(&path).map_or(text.len() as u64, |m| m.len());
             let (mut sigs, mut tick) = (
                 Signals::install()?,
                 tokio::time::interval(Duration::from_millis(200)),
@@ -1770,10 +1763,61 @@ pub(crate) async fn cmd_server_action(
     Ok(())
 }
 
+/// The last `n` lines of `f`, each ending in a newline, and the length read.
+/// Reads backward from the end, so a long-lived log is not loaded whole.
+fn tail_lines(f: &mut std::fs::File, n: usize) -> std::io::Result<(Vec<u8>, u64)> {
+    const BLOCK: u64 = 64 * 1024;
+    let len = f.metadata()?.len();
+    let (mut start, mut buf, mut newlines) = (len, Vec::new(), 0);
+    // More than `n` newlines guarantee `n` whole lines after the first one.
+    while start > 0 && newlines <= n {
+        let step = start.min(BLOCK);
+        start -= step;
+        let mut block = vec![0; usize::try_from(step).map_err(std::io::Error::other)?];
+        f.seek(SeekFrom::Start(start))?;
+        f.read_exact(&mut block)?;
+        newlines += block.iter().filter(|&&b| b == b'\n').count();
+        block.extend_from_slice(&buf);
+        buf = block;
+    }
+    let mut out = Vec::new();
+    if n > 0 && !buf.is_empty() {
+        let text = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        let segs: Vec<&[u8]> = text.split(|&b| b == b'\n').collect();
+        for l in &segs[segs.len().saturating_sub(n)..] {
+            out.extend_from_slice(l);
+            out.push(b'\n');
+        }
+    }
+    Ok((out, len))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tail_lines_reads_only_the_end_and_matches_a_whole_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let body: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
+        for text in ["", "a", "a\n", "a\nb", "\n\n", body.as_str()] {
+            std::fs::write(&path, text).unwrap();
+            for n in [0, 1, 2, 3, 500, 30_000] {
+                let (out, len) = tail_lines(&mut std::fs::File::open(&path).unwrap(), n).unwrap();
+                let all: Vec<&str> = text.lines().collect();
+                let want: String = all[all.len().saturating_sub(n)..]
+                    .iter()
+                    .map(|l| format!("{l}\n"))
+                    .collect();
+                assert_eq!(
+                    (String::from_utf8(out).unwrap(), len),
+                    (want, text.len() as u64)
+                );
+            }
+        }
+    }
 
     #[test]
     fn open_log_restricts_regular_and_rotated_logs_while_preserving_fifo_sinks() {

@@ -166,12 +166,13 @@ export class SessionViews {
       } finally { reading = false }
     }
     const scheduleFlush = () => { if (!flush && alive()) flush = setTimeout(() => { flush = undefined; if (alive()) store.flushOverlay() }, 33) }
+    // The overlay shows streamed text and tool states; re-read only for events it cannot show.
     const schedule = () => { if (!refresh && alive()) refresh = setTimeout(() => { refresh = undefined; void read().catch((e: unknown) => { if (alive()) store.set("status", `Transcript refresh failed: ${String(e)}`) }) }, 250) }
     abort.signal.addEventListener("abort", () => { if (refresh) clearTimeout(refresh); if (flush) clearTimeout(flush) }, { once: true })
     while (alive()) {
       try {
         if (!store.state.selected) { const s = await this.client.request<SessionInfo>("GET", `/v2/sessions/${encodeURIComponent(id)}`); if (!alive()) return; store.openSession(s) }
-        await this.client.streamSession(id, store.fold.lastSeq, (f) => { if (!alive()) return; if (f.resync) { store.markLiveLost(); throw new Error("Transcript resync requested") }; if (!f.event) return; const eff = store.applyEvent(f.event, { deferCursor: true }); if (eff.changed) scheduleFlush(); if (eff.durable || eff.finished) schedule() }, abort.signal, async () => { const evs = await this.client.listEventsSince(id, store.fold.lastSeq); if (!alive()) return; for (const ev of evs) store.applyEvent(ev, { deferCursor: true }); store.flushOverlay(); await read(); if (alive()) store.set("connected", true) })
+        await this.client.streamSession(id, store.fold.lastSeq, (f) => { if (!alive()) return; if (f.resync) { store.markLiveLost(); throw new Error("Transcript resync requested") }; if (!f.event) return; const ev = f.event, eff = store.applyEvent(ev, { deferCursor: true }); if (eff.changed) scheduleFlush(); const fp = eff.foldedPartMessage, delta = ev.partAppended || ev.partReplaced || (fp !== undefined && !store.isProjectedFinished(fp)); if (eff.finished || (eff.durable && !delta)) schedule() }, abort.signal, async () => { const evs = await this.client.listEventsSince(id, store.fold.lastSeq); if (!alive()) return; for (const ev of evs) store.applyEvent(ev, { deferCursor: true }); store.flushOverlay(); await read(); if (alive()) store.set("connected", true) })
         if (alive()) throw new Error("Transcript stream disconnected")
       } catch (e) { if (!alive()) return; store.set("connected", false); store.markLiveLost(); store.set("status", `Reconnecting: ${String(e)}`); await abortSleep(abort.signal, 800) }
     }
@@ -487,15 +488,18 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     if (typeof client.listMessagesTail === "function") {
       const keep = Math.max(50, Math.min(transcriptLimit, store.state.messages.length + 16))
       let page = await client.listMessagesTail(sel.id, { tail: keep })
-      rows = page.messages
+      const pages = [page.messages]
       // A long tool loop can push the user message needed to identify the turn off the tail.
-      while (store.state.running && store.state.selected?.id === sel.id && page.hasMore && page.nextCursor && !page.messages.some((m) => m.role === "ROLE_USER")) {
+      // Stop once the rows reach loaded history that already holds it: setMessages keeps that prefix.
+      const turnStartLoaded = (first: string) => { const loaded = store.state.messages, k = loaded.findIndex((m) => m.id === first); for (let i = 0; i < k; i++) if (loaded[i]!.role === "ROLE_USER") return true; return false }
+      while (store.state.running && store.state.selected?.id === sel.id && page.hasMore && page.nextCursor && !page.messages.some((m) => m.role === "ROLE_USER") && !(page.messages.length && turnStartLoaded(page.messages[0]!.id))) {
         const before = page.nextCursor
         const older = await client.listMessagesTail(sel.id, { before, limit: 50 }).catch(() => undefined)
         if (!older?.messages.length || older.nextCursor === before) break
-        rows = [...older.messages, ...rows]
+        pages.unshift(older.messages)
         page = older
       }
+      rows = pages.flat()
       pagination = { hasOlder: page.hasMore, olderCursor: page.nextCursor }
     } else rows = await client.listMessages(sel.id)
     if (ticket < readApplied) return; readApplied = ticket
@@ -578,6 +582,8 @@ export function createSubscriptions({ client, store, backend, turns, status, not
   }
   const sessionListRefreshLater = createDebounce(() => { void refreshSessionList().catch(() => undefined) }, treeDbOpts)
   const sessionRefreshLater = createDebounce(() => { void refreshSession().catch(() => undefined) }, treeDbOpts)
+  // Each read runs a worktree scan on the daemon; a gap fill replays many finished messages at once.
+  const vcsRefreshLater = createDebounce(() => { void refreshVcs() }, dbOpts)
   const flushNow = () => {
     clearTimeout(flushTimer); flushTimer = undefined
     const hasPatches = pendingSessionPatches.size > 0, hasOverlay = overlayDirty
@@ -653,7 +659,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
     if (folded && eff.changed) { if (ev.partStarted?.kind === "tool_call") activeTools.set(ev.partStarted.part, fp); if (ev.toolStateChanged) { const { part, state: st } = ev.toolStateChanged; if (st === "TOOL_EXECUTION_STATE_PENDING" || st === "TOOL_EXECUTION_STATE_RUNNING") activeTools.set(part, fp); else if (st) activeTools.delete(part) } }
     if (eff.durable && ev.partDeleted) activeTools.delete(ev.partDeleted.part)
     // Publish the finished message with the turn end below: its final re-render replaces the reply's text renderables, and a click before the next frame would miss them.
-    if (eff.finished) { flushNow(); for (const [p, m] of activeTools) if (m === eff.finished.message) activeTools.delete(p); void refreshVcs() }
+    if (eff.finished) { flushNow(); for (const [p, m] of activeTools) if (m === eff.finished.message) activeTools.delete(p); vcsRefreshLater.schedule() }
     if (boundary) quietRefreshDue = true
     if (quietRefreshDue && (boundary || eff.changed)) { if (activeTools.size) quietRefresh.cancel(); else quietRefresh.schedule() }
     turns.observe(eff)
@@ -726,7 +732,7 @@ export function createSubscriptions({ client, store, backend, turns, status, not
       }
     })()
   }
-  return { refreshMessages, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; clearReconcileTimer(); stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); sessionListRefreshLater.cancel(); sessionRefreshLater.cancel(); pendingSessionPatches.clear(); if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined } }, get closing() { return closing }, get streamReady() { return streamReady } }
+  return { refreshMessages, loadOlderMessages, scheduleRefresh: () => refreshLater.schedule(), startStream, startGlobalStream, stopSessionStream, stopGlobalStream: () => globalAbort?.abort(), deleteSession: async (id: string) => { selfDeleting.add(id); setTimeout(() => selfDeleting.delete(id), 20_000); await client.deleteSession(id) }, dispose: () => { closing = true; clearReconcileTimer(); stopSessionStream(); globalAbort?.abort(); refreshLater.cancel(); projectsRefreshLater.cancel(); catalogRefreshLater.cancel(); sessionListRefreshLater.cancel(); sessionRefreshLater.cancel(); vcsRefreshLater.cancel(); pendingSessionPatches.clear(); if (flushTimer) { clearTimeout(flushTimer); flushTimer = undefined } }, get closing() { return closing }, get streamReady() { return streamReady } }
 }
 
 const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? "" : "s"}`
@@ -869,10 +875,10 @@ export function createTurnRunner({ store, client, sleep = (ms) => Bun.sleep(ms),
       status(`Running shell · ${item.text}`); store.set("pendingShell", item.text)
       try {
         // A visitor's allowed Bash turn runs with the host's sandbox and
-        // cannot select an agent or override the model.
+        // cannot override the model.
         const turn = store.state.remoteVisitor
           ? await client.createShellTurn(item.session, item.text)
-          : await client.createShellTurn(item.session, item.text, sel.agent, sel.model)
+          : await client.createShellTurn(item.session, item.text, sel.model)
         if (store.state.selected?.id !== item.session) return true
         store.dequeue(item.id)
         batch(() => { store.rememberShell(turn.id, item.text); store.set("pendingShell", undefined) })

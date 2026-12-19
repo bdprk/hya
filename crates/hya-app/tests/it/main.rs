@@ -568,6 +568,21 @@ async fn session_reads_combine_replay_and_only_the_current_owner() -> anyhow::Re
         page: Some(pb::PageRequest { cursor, limit: 1 }),
         ..Default::default()
     };
+    // Filters read placements, so rows that are not rendered are never folded.
+    let reads = journal.projection_reads();
+    let archived = pb::ListSessionsRequest {
+        archived_only: true,
+        ..request(String::new())
+    };
+    assert!(
+        local
+            .list(archived, None)
+            .await
+            .unwrap()
+            .sessions
+            .is_empty()
+    );
+    assert_eq!(journal.projection_reads(), reads);
     let a = local.list(request(String::new()), None).await.unwrap();
     assert_eq!(a.sessions.len(), 1);
     let page = a.page.unwrap();
@@ -604,7 +619,11 @@ async fn session_reads_combine_replay_and_only_the_current_owner() -> anyhow::Re
     assert!(!fresh.busy);
     // Reuse exactly the same Arc and timestamps to force the metadata
     // cache path. Neither owner data nor an active run belongs in that cache.
-    let snapshot = local.scan(None).await.unwrap();
+    let placed = local.placed().await.unwrap();
+    let snapshot = local
+        .load(placed.into_iter().map(|(r, _)| r))
+        .await
+        .unwrap();
     let rows = [snapshot.iter().find(|(s, _)| s.session == first).unwrap()];
     let mut cached = local.batch().await.unwrap();
     let mut pinned = remote.batch().await.unwrap();

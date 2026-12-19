@@ -8,8 +8,8 @@ use hya_session::store::ports::{
 use std::sync::Arc;
 
 /// Read-only usage reports, including child session traversal.
-pub trait UsageReader: ProjectionRead + SessionHistory {}
-impl<T: ProjectionRead + SessionHistory + ?Sized> UsageReader for T {}
+pub trait UsageReader: ProjectionRead + SessionLineage {}
+impl<T: ProjectionRead + SessionLineage + ?Sized> UsageReader for T {}
 
 /// Capture prior contents and read the folded workspace.
 pub trait SnapshotStorage: ProjectionRead + BlobInventory {}
@@ -21,11 +21,19 @@ impl<T: ProjectionRead + WorkspaceExclusions + ?Sized> WorkspaceStorage for T {}
 
 /// The durable side of the bundle host. No turn gates or reducer registration.
 pub trait HostStorage:
-    UsageReader + ProjectCatalog + HostIndex + EventWriter + ClaimFence + BundleLeases + BundleState
+    UsageReader
+    + SessionHistory
+    + ProjectCatalog
+    + HostIndex
+    + EventWriter
+    + ClaimFence
+    + BundleLeases
+    + BundleState
 {
 }
 impl<
     T: UsageReader
+        + SessionHistory
         + ProjectCatalog
         + HostIndex
         + EventWriter
@@ -40,6 +48,7 @@ impl<
 /// The session kernel. Bundle state and lease acquisition are private to the host.
 pub trait EngineStorage:
     UsageReader
+    + SessionHistory
     + SnapshotStorage
     + WorkspaceStorage
     + SessionLineage
@@ -54,6 +63,7 @@ pub trait EngineStorage:
 }
 impl<
     T: UsageReader
+        + SessionHistory
         + SnapshotStorage
         + WorkspaceStorage
         + SessionLineage

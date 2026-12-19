@@ -56,7 +56,23 @@ Steps from separate calls may overlap. Within each step, use the callbacks seria
 
 ### 1. Get `hya-bundle-sdk`
 
-Every Hya GitHub Release publishes a target-specific `hya-abi-v3-sdk-<sdk_version>-<target>.tar.gz` archive (alongside `ABI-SDK-SHA256SUMS` and a detached `.sigstore.json` bundle). From a Hya source checkout, you can also package the standalone SDK archive yourself:
+Select an exact [SDK release](https://github.com/chrono-foundry/hya/releases/tag/sdk-v1.0.0), not a host tag. Each `sdk-vX.Y.Z` publishes `sdk-manifest.json`, `SHA256SUMS`, and a `.sigstore.json` proof for each file. Verify the selection before extracting it. For example, with Cosign and the GitHub CLI:
+
+```sh
+version=1.0.0
+tag=sdk-v$version
+target=$(rustc -vV | awk '/^host: /{print $2}')
+archive=hya-abi-v3-sdk-$version-$target.tar.gz
+gh release download "$tag" -R chrono-foundry/hya -p "$archive" -p "$archive.sigstore.json"
+cosign verify-blob --bundle "$archive.sigstore.json" \
+  --certificate-identity "https://github.com/chrono-foundry/hya/.github/workflows/release.yml@refs/tags/$tag" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$archive" &&
+  mkdir sdk && tar -xzf "$archive" -C sdk && cp sdk/Cargo.lock.abi sdk/Cargo.lock
+```
+
+Lock the exact version for reproducible downloads. Declare a compatible major (`version = "1"`) for source dependencies; only raise the minimum minor if the code actually needs a newer API. Deprecation keeps the old API callable until a new major. Code using only existing APIs does not require a newer host. SDK features describe build support; at run time use ABI negotiation, not a comparison against the host release or `DescribeResponse.sdk`.
+
+For local development you can also package the standalone SDK archive yourself:
 
 ```sh
 cargo run --locked -p xtask -- package-abi-v3-sdk --out dist-sdk
@@ -111,7 +127,7 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-hya-bundle-sdk = { path = "../sdk/crates/hya-bundle-sdk" }
+hya-bundle-sdk = { version = "1", path = "../sdk/crates/hya-bundle-sdk" }
 ```
 
 Implement `BundleAuthor` and a managed `tools::Tool` in `src/lib.rs`:

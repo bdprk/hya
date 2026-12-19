@@ -38,16 +38,15 @@ pub(super) fn stamp_metadata(
         size,
     })
 }
-pub(super) async fn external_changes(known: &BTreeMap<String, FileStamp>) -> Vec<FileStamp> {
-    let mut out = vec![];
-    for (p, b) in known {
-        if let Some(a) = stamp(Path::new(p)).await
-            && a != *b
-        {
-            out.push(a);
-        }
-    }
-    out
+/// Blocking: callers run the whole batch on one blocking thread.
+pub(super) fn external_changes(known: &BTreeMap<String, FileStamp>) -> Vec<FileStamp> {
+    known
+        .iter()
+        .filter_map(|(p, b)| {
+            let abs = std::path::absolute(p).ok()?;
+            stamp_metadata(&abs, std::fs::metadata(&abs)).filter(|a| a != b)
+        })
+        .collect()
 }
 pub fn observation(session: SessionId, external: bool, files: Vec<FileStamp>) -> Option<Event> {
     (!files.is_empty()).then_some(Event::FilesObserved {

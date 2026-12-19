@@ -1,7 +1,7 @@
 //! Endpoints for hya-remote/2. The relay sees only Noise records. Requiring
 //! hybrid TLS *inside* the tunnel keeps hop TLS, WebSocket and gRPC independent.
 use super::{
-    client::{ClientConfig as RelayConfig, RelayClient},
+    client::RelayClient,
     link::RelayLink,
     transport::ChunkTransport,
     tunnel::{NoiseStream, TunnelConfig},
@@ -103,13 +103,12 @@ pub fn binding(secured: &PairedStream) -> io::Result<[u8; 32]> {
 }
 
 /// A pin is always supplied by the invitation or device store, never by the proxy.
-pub async fn connect(link: &RelayLink, pin: &[u8; 32], worker: bool) -> io::Result<PairedStream> {
-    let client = if worker {
-        RelayClient::cloudflare(link.address().clone(), link.room_id().clone(), None)
-    } else {
-        RelayClient::from_link(link, RelayConfig::default())
-    }
-    .map_err(io::Error::other)?;
+/// `client` must reach `link`'s relay; reusing it shares its relay connection.
+pub async fn connect(
+    client: &RelayClient,
+    link: &RelayLink,
+    pin: &[u8; 32],
+) -> io::Result<PairedStream> {
     let leg = client
         .open_with_token(link.room_id(), &link.open_token())
         .await
