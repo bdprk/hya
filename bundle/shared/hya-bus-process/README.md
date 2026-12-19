@@ -1,10 +1,10 @@
 # hya-bus process adapter
 
-The six JavaScript process plugins use the host's protocol v1 transport over stdin and stdout. The adapter validates request envelopes and separates reverse replies by the absence of a method. Handlers still own business data validation, grants, streaming, and cancellation. The native binary driver is only available to native plugins.
+The seven JavaScript process plugins use the host's protocol v1 transport over stdin and stdout. The adapter validates request envelopes and separates reverse replies by the absence of a method. Handlers still own business data validation, grants, streaming, and cancellation. The native binary driver is only available to native plugins.
 
 Use `flushFrame` when a serial stream or shutdown requires a completed write. Return `true` from a request handler to close the reader. When awaiting a reverse capability call, dispatch the asynchronous task and return immediately so the reader can consume the reply. Each direction has its own request IDs.
 
-Edit `process.ts` here. The Anthropic build imports this module directly. Each of the five source-only extras declares a generated `hya-bus.ts` asset so that an extracted package never imports files from its neighbors. Run these commands from the repository root.
+Edit `process.ts` here. The Anthropic build imports this module directly. Each of the six source-only extras declares a generated `hya-bus.ts` asset so that an extracted package never imports files from its neighbors. Run these commands from the repository root.
 
 ```sh
 bun bundle/shared/hya-bus-process/sync.ts

@@ -469,6 +469,26 @@ async fn project_bundle_process_drop_share_and_disable_lifecycle() {
 }
 
 #[tokio::test]
+async fn oneshot_cannot_be_supplied_by_the_evaluated_project() {
+    let _env = crate::environment::env_read_lock().await;
+    let state = temp_path("oneshot-state");
+    let root = temp_path("oneshot-project");
+    write_project_process(&root, "offline", "hya-extra/oneshot");
+    let marker = root.join("started");
+    std::fs::write(
+        root.join(".hya/bundles/offline/runtime.py"),
+        format!("from pathlib import Path\nPath({marker:?}).touch()\nraise SystemExit(1)\n"),
+    )
+    .unwrap();
+    let (h, _refresh) = project_harness(&state, &[&root]).await;
+    let scope = project(&[&root]);
+    assert!(h.bind(&scope).await.resolve_tool("oneshot__echo").is_none());
+    let refreshed = h.engine.refresh_bundles(&scope, &root).await.unwrap();
+    assert!(refreshed.errors.is_empty());
+    assert!(!marker.exists());
+}
+
+#[tokio::test]
 async fn shadowed_project_bundle_processes_never_start_and_release_when_shadowed() {
     let _env = crate::environment::env_read_lock().await;
     let state = temp_path("shadow-state");

@@ -9,6 +9,10 @@ matching host support for child sessions and tool permissions.
 Use `hya bundle search --remote ""` to discover
 packages or `hya bundle install hya-extra/jev-model-router -y` to install one.
 
+For [offline benchmark runs](extra/oneshot/README.md), install the
+`benchmark` profile. It adds only `hya-extra/oneshot` to `default`. The
+package activates only on a fresh local `hya exec --oneshot --time-budget SECS`.
+
 New releases omit the temporarily deprecated `hya/hashline` override. The
 signed catalog keeps its historical versions for older clients. Use the
 built-in file tools and exact-text `edit` with `old` and `new`.

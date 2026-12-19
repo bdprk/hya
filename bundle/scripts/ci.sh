@@ -25,6 +25,7 @@ python3 scripts/test-bus-drivers.py .. dist "$RUNNER_TEMP/drivers"
 python3 scripts/test-goal-bus.py "$HYA_BIN" "$RUNNER_TEMP/drivers"
 python3 scripts/catalog.py dist
 python3 scripts/test-snapshot.py "$HYA_BIN" dist
+python3 scripts/test-oneshot.py "$HYA_BIN" dist/registry.json
 url="file://$PWD/dist/registry.json"
 "$HYA_BIN" bundle install --registry "$url" --profile default -y
 "$HYA_BIN" bundle list --json > "$RUNNER_TEMP/list.json"

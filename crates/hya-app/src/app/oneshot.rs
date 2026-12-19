@@ -29,6 +29,14 @@ pub(crate) fn configure(id: &str, command: &mut Vec<String>) {
                 clock.budget().as_secs().to_string(),
                 clock.elapsed().as_millis().to_string(),
             ]);
+            // Bundled processes do not inherit stderr or the host environment.
+            // Reuse only the caller's explicitly enabled startup trace.
+            if let Some(file) = std::env::var_os("HYA_STARTUP_TRACE_FILE")
+                && let Ok(path) = std::path::absolute(file)
+                && let Some(value) = path.to_str()
+            {
+                command.push(value.to_owned());
+            }
         });
     }
 }
@@ -40,25 +48,28 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn opt_in_is_local_even_with_a_deadline() {
+    async fn opt_in_is_local_even_with_a_deadline() -> anyhow::Result<()> {
         RunContext::new(Some(Duration::from_secs(60)))
             .scope(async {
                 assert!(!selectable(BUNDLE));
                 let mut args = Vec::new();
                 configure(BUNDLE, &mut args);
                 assert!(args.is_empty());
-                run(deadline::current().unwrap(), async {
+                let clock = deadline::current().ok_or_else(|| anyhow::anyhow!("missing clock"))?;
+                run(clock, async {
                     assert!(selectable(BUNDLE));
                     configure("hya/network", &mut args);
                     assert!(args.is_empty());
                     configure(BUNDLE, &mut args);
                     assert_eq!(&args[..2], ["--offline-run", "60"]);
-                    assert!(!tokio::spawn(async { selectable(BUNDLE) }).await.unwrap());
+                    assert!(!tokio::spawn(async { selectable(BUNDLE) }).await?);
+                    Ok::<_, anyhow::Error>(())
                 })
-                .await;
+                .await?;
                 assert!(!selectable(BUNDLE));
                 assert!(selectable("hya/network"));
+                Ok(())
             })
-            .await;
+            .await
     }
 }

@@ -656,10 +656,10 @@ impl ProjectScopeRefresh {
                 *rec = BundleRecord::default();
                 continue;
             }
-            let enabled = rec.published.as_ref().map(|p| {
-                base.profile_overrides
-                    .allows_bundle(self.installed.profile(), p.catalog.bundle())
-            });
+            let enabled = rec
+                .published
+                .as_ref()
+                .map(|p| self.project_enabled(&base.profile_overrides, &p.catalog));
             let enabled_changed = rec.enabled != enabled;
             rec.enabled = enabled;
             if enabled == Some(false)
@@ -843,6 +843,17 @@ impl ProjectScopeRefresh {
             res => res,
         }
     }
+    // An evaluated project must never supply or shadow the offline-run
+    // package. Check before composing sources, which can spawn a process.
+    fn project_enabled(
+        &self,
+        overrides: &BundleProfileOverrides,
+        catalog: &PreparedCatalog,
+    ) -> bool {
+        catalog.bundle().identity().id != super::oneshot::BUNDLE
+            && overrides.allows_bundle(self.installed.profile(), catalog.bundle())
+    }
+
     async fn prepare_bundle(
         &self,
         dir: &Path,
@@ -852,7 +863,7 @@ impl ProjectScopeRefresh {
         let catalog =
             prepare_project_bundle_dir(dir).map_err(|e| CoreError::Invalid(e.to_string()))?;
         let id = catalog.bundle().identity().id.clone();
-        let enabled = overrides.allows_bundle(self.installed.profile(), catalog.bundle());
+        let enabled = self.project_enabled(overrides, &catalog);
         let mut published = PublishedBundle {
             enabled,
             catalog,

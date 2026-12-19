@@ -1,3 +1,5 @@
+import { closeSync, constants, fstatSync, openSync, writeSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { ProcessBus, flushFrame } from "./hya-bus";
 import { RunBudget } from "./budget";
 import { Evidence } from "./evidence";
@@ -83,20 +85,34 @@ export class Oneshot {
 }
 
 if (import.meta.main) {
-  const clock = offlineBudget(Bun.argv.slice(2));
+  const clock = offlineBudget(Bun.argv.slice(2, 5));
+  const trace = Bun.argv[5];
+  function recordTiming() {
+    if (!clock || !trace || !isAbsolute(trace)) return;
+    try {
+      // The host has already created this opt-in trace. Never truncate,
+      // create, follow symlinks or expose task content in it.
+      const fd = openSync(trace, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        if (fstatSync(fd).isFile()) writeSync(fd, JSON.stringify({ oneshot_timing: clock.timing() }) + "\n");
+      } finally {
+        closeSync(fd);
+      }
+    } catch { /* diagnostics must not interrupt delivery */ }
+  }
   const run = new Oneshot(clock);
   await new ProcessBus().serve({
     async request({ id, method, params }) {
       if (id === undefined) return;
       try {
-        await flushFrame({ jsonrpc: "2.0", id, result: run.handle(method, params) });
+        const result = run.handle(method, params);
+        if (method === "hook/chat.params" || method === "hook/tool.execute.after" || method === "shutdown")
+          recordTiming();
+        await flushFrame({ jsonrpc: "2.0", id, result });
       } catch {
         await flushFrame({ jsonrpc: "2.0", id, error: { code: -32603, message: "Oneshot hook failed" } });
       }
-      if (method === "shutdown") {
-        if (clock) console.error("oneshot-timing " + JSON.stringify(clock.timing()));
-        return true;
-      }
+      if (method === "shutdown") return true;
     },
   });
 }

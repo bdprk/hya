@@ -38,6 +38,8 @@ impl FlagCaps {
     pub(crate) const HEADLESS_RUNTIME: Self = Self(
         Self::MODEL | Self::YOLO | Self::BUNDLES | Self::BARE | Self::PURE | Self::DB | Self::TRUST,
     );
+    pub(crate) const ONESHOT_RUNTIME: Self =
+        Self(Self::HEADLESS_RUNTIME.0 & !(Self::BARE | Self::PURE));
     pub(crate) const DRIVER_RUNTIME: Self =
         Self(Self::MODEL | Self::YOLO | Self::BUNDLES | Self::BARE | Self::PURE | Self::TRUST);
     pub(crate) const ACP: Self =
@@ -119,7 +121,7 @@ cli_structs! {
     ExecArgs [Args, Clone, Debug, PartialEq, Eq] {
         prompt: String, #[arg(long)] json: bool, #[arg(long, requires = "json")] include_subagents: bool,
         #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..))] time_budget: Option<u64>,
-        #[arg(long, requires = "time_budget", conflicts_with_all = ["session", "continue_session", "actions", "bare", "pure"], help = "Run a fresh offline benchmark with the installed oneshot bundle (requires --time-budget)")] oneshot: bool,
+        #[arg(long, requires = "time_budget", conflicts_with_all = ["session", "continue_session", "actions"], help = "Run a fresh offline benchmark with the installed oneshot bundle (requires --time-budget)")] oneshot: bool,
         #[arg(short = 'c', long = "continue", conflicts_with_all = ["session", "ephemeral"])] continue_session: bool,
         #[arg(short = 's', long, value_name = "SESSION_ID", conflicts_with = "ephemeral")] session: Option<String>,
         #[arg(long)] ephemeral: bool,
@@ -387,7 +389,8 @@ pub(crate) fn command_caps(cmd: &Command) -> Option<(&'static str, FlagCaps)> {
         Command::Trust { .. } => "hya trust": NONE, Command::Profile { .. } => "hya profile": NONE,
         Command::Abi { .. } => "hya abi info": NONE, Command::Permissions { .. } => "hya permissions": DB_ONLY,
         Command::Config { command: C::Schema { .. } } => "hya config": NONE, Command::Config { command: C::Show { .. } } => "hya config": CONFIG_SHOW, Command::Config { .. } => "hya config": DB_ONLY,
-        Command::Attach(_) => "hya attach": ATTACH, Command::Exec(_) => "hya exec": HEADLESS_RUNTIME, Command::Acp(_) => "hya acp": ACP,
+        Command::Attach(_) => "hya attach": ATTACH, Command::Exec(ExecArgs { oneshot: true, .. }) => "hya exec --oneshot": ONESHOT_RUNTIME,
+        Command::Exec(_) => "hya exec": HEADLESS_RUNTIME, Command::Acp(_) => "hya acp": ACP,
         Command::Server { action: S::Run { .. } } => "hya server run": FULL_RUNTIME, Command::Server { action: S::Start { .. } } => "hya server start": FULL_RUNTIME,
         Command::Server { action: S::Restart { .. } } => "hya server restart": FULL_RUNTIME, Command::Server { action: S::Upgrade { .. } } => "hya server upgrade": FULL_RUNTIME,
         Command::Server { action: S::Reload { .. } } => "hya server reload": DB_ONLY, Command::Server { action: S::Stop { .. } } => "hya server stop": DB_ONLY,
@@ -634,14 +637,24 @@ mod tests {
             "hya exec x --oneshot --time-budget 0",
             "hya exec x --oneshot --time-budget 60 --continue",
             "hya exec x --oneshot --time-budget 60 --session x",
-            "hya --bare exec x --oneshot --time-budget 60",
-            "hya --pure exec x --oneshot --time-budget 60",
             "hya exec x --oneshot --time-budget 60 --ephemeral --actions",
         ] {
             assert!(
                 Cli::try_parse_from(invalid.split_whitespace()).is_err(),
                 "{invalid}"
             );
+        }
+        // Global flags may precede the subcommand. Validate them with
+        // the same capability table as the real CLI dispatch.
+        for flag in ["--bare", "--pure"] {
+            for cmd in [
+                format!("hya {flag} exec x --oneshot --time-budget 60"),
+                format!("hya exec {flag} x --oneshot --time-budget 60"),
+            ] {
+                let cli = p(&cmd);
+                let (label, caps) = command_caps(cli.command.as_ref().unwrap()).unwrap();
+                assert!(validate_flag_caps(&cli, label, caps).is_err(), "{cmd}");
+            }
         }
         let Some(Command::Exec(run)) = p("hya exec x --time-budget 60").command else {
             panic!()

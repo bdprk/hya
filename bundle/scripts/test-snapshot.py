@@ -99,8 +99,8 @@ x509-cert="0.2"
     subprocess.run(['cargo', 'run', '--quiet', '--', *files], cwd=tmp, env=env, check=True)
     def cli(*cmd):
         return subprocess.check_output([hya, 'bundle', *cmd], cwd=tmp, env=env, text=True)
-    result = cli('install', '--profile', 'default', '--require-official', '-y')
-    expected = sorted(data['profiles']['default']['bundles'])
+    result = cli('install', '--profile', args.profile, '--require-official', '-y')
+    expected = sorted(data['profiles'][args.profile]['bundles'])
     actual = sorted(r['name']+'@'+r['version'] for r in json.loads(cli('list', '--json')))
     if expected != actual or result.count('trust_tier=official') != len(expected):
         raise ValueError(result)
@@ -120,6 +120,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('hya', type=Path)
     parser.add_argument('dist', type=Path)
+    parser.add_argument('--profile', default='default')
     parser.add_argument('--bot', type=Path)
     parser.add_argument('--cache', type=Path)
     args = parser.parse_args()

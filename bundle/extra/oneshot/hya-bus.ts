@@ -1,5 +1,5 @@
-// hya-bus process adapter. Edit bundles/shared/hya-bus-process/process.ts,
-// then run bun bundles/shared/hya-bus-process/sync.ts to refresh bundle assets.
+// hya-bus process adapter. Edit bundle/shared/hya-bus-process/process.ts,
+// then run bun bundle/shared/hya-bus-process/sync.ts to refresh bundle assets.
 import { createInterface } from "node:readline";
 
 /** Process protocol v1 retains JSON-RPC framing. Validate business data at the endpoint. */
