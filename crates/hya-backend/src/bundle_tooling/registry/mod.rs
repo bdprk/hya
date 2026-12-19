@@ -342,9 +342,10 @@ impl RegistryClient {
     }
     fn cache_dir(&self) -> anyhow::Result<PathBuf> {
         // A catalog's advisory feed is signed apart from the v2 registry's, so an
-        // official catalog keeps its own cache and rollback state at any URL.
+        // official catalog keeps its own cache and rollback state at any URL. The
+        // key holds a byte segment() rejects, so no registry name can share it.
         let key = if self.is_official() && self.is_snapshot() {
-            "official-catalog"
+            "official@catalog"
         } else {
             &self.name
         };
@@ -1998,6 +1999,23 @@ mod tests {
                 catalog.cache_dir().unwrap()
             );
         }
+    }
+
+    #[test]
+    fn no_registry_name_shares_the_official_catalog_state() {
+        let cfg = RegistryConfig {
+            official_disabled: false,
+            registries: vec![RegistryEntry {
+                name: "official-catalog".into(),
+                url: "https://example.org/v2".into(),
+            }],
+        };
+        let user = cfg.clients(Some("official-catalog")).unwrap().remove(0);
+        let catalog = cfg.clients(Some(OFFICIAL_CATALOG)).unwrap().remove(0);
+        assert!(!user.is_official() && catalog.is_official());
+        let key = catalog.cache_dir().unwrap();
+        assert!(segment(key.file_name().unwrap().to_str().unwrap()).is_err());
+        assert_ne!(user.cache_dir().unwrap(), key);
     }
 
     #[tokio::test]

@@ -2528,21 +2528,20 @@ impl TurnBinding {
             }
             valias[k].insert(alias.clone(), canon);
         }
-        let (mut pm0, mut mtools) = assign_kind(bid, ns, 0, by_kind, &ids[0], &valias[0], Some(2))?;
+        let (pm0, mut mtools) = assign_kind(bid, ns, 0, by_kind, &ids[0], &valias[0], Some(2))?;
         let (mut pm1, _) = assign_kind(bid, ns, 1, by_kind, &ids[1], &valias[1], None)?;
         let (pm2, mut mmcps) = assign_kind(bid, ns, 2, by_kind, &ids[2], &valias[2], Some(0))?;
         if let Some(dup) = pm0.keys().find(|n| pm2.contains_key(*n)) {
             return Err(coll(bid, dup.clone()));
         }
-        // First validate the agent's own references, then remove every
-        // public spelling of a withheld tool, including explicit aliases.
-        // Keep the original advertise filter (empty means advertise all).
-        let (mut withheld_names, mut withheld_mcps) = (BTreeSet::new(), BTreeSet::new());
+        // The tools and the public names of MCP servers withheld from above;
+        // removed once the agent's own names are known to be valid.
+        let (mut tools0, mut withheld_mcps) = (BTreeSet::new(), BTreeSet::new());
         let mut skill_facade = ids[0].contains("harness:tool/skill");
         if let Some(denied) = policy.inherited_denials.as_deref() {
             // Match each tool by every key a spawner may have refused it
             // under, and by every name it answers to here.
-            let tools0: BTreeSet<String> = pm0
+            tools0 = pm0
                 .iter()
                 .filter(|(name, id)| {
                     let c = &by_kind[0][id.as_str()];
@@ -2555,15 +2554,6 @@ impl TurnBinding {
                 })
                 .map(|(_, id)| id.clone())
                 .collect();
-            pm0.retain(|name, id| {
-                if tools0.contains(id) {
-                    mtools.remove(name);
-                    withheld_names.insert(name.clone());
-                    return false;
-                }
-                true
-            });
-            // Removed below, once the tools each server expands to are known.
             withheld_mcps = pm2
                 .iter()
                 .filter(|(_, id)| denied.contains(*id))
@@ -2645,6 +2635,9 @@ impl TurnBinding {
                         tools.insert(pname.clone(), res.clone());
                     }
                     CandKind::Mcp(res) => {
+                        if tools.contains_key(pname) {
+                            return Err(coll(bid, pname.clone()));
+                        }
                         tools.insert(pname.clone(), res.clone());
                     }
                     CandKind::Skill(_) => return Err(unknown_ref(bid, KIND[k], cid)),
@@ -2664,7 +2657,18 @@ impl TurnBinding {
             e.name = pname.clone();
             skills.push(e);
         }
-        // A withheld MCP server takes the tools it expands to with it.
+        // Every name now has one owner. Remove every public spelling of a
+        // withheld tool, including explicit aliases, and a withheld MCP
+        // server with the tools it expands to. Keep the original advertise
+        // filter (empty means advertise all).
+        let mut withheld_names = BTreeSet::new();
+        for (name, id) in &pm0 {
+            if tools0.contains(id) {
+                tools.remove(name);
+                mtools.remove(name);
+                withheld_names.insert(name.clone());
+            }
+        }
         for srv in withheld_mcps {
             mmcps.remove(&srv);
             let exp = mcp_exp.remove(&srv).unwrap_or_default();
@@ -3115,16 +3119,11 @@ impl TurnBinding {
                 Ok(h) => h,
                 Err(BE::UnknownResourceReference { .. })
                     if r.strip_prefix("harness:tool/").is_some_and(|n| {
-                        let present = by_kind[0]
-                            .iter()
-                            .filter(|(id, _)| id.starts_with("harness:tool/"))
-                            .any(|(_, c)| c.short == n || c.aliases.iter().any(|a| a == n));
-                        !present
-                            && (self.place.known_bundle_tools.contains(n)
-                                || bundles
-                                    .bundles()
-                                    .iter()
-                                    .any(|b| b.tools().iter().any(|t| t.local_id == n)))
+                        self.place.known_bundle_tools.contains(n)
+                            || bundles
+                                .bundles()
+                                .iter()
+                                .any(|b| b.tools().iter().any(|t| t.local_id == n))
                     }) =>
                 {
                     continue;
@@ -3653,9 +3652,20 @@ fn resolve_ref(
                 plane: policy.plane.as_str().into(),
             });
         }
-        return by_kind[k]
-            .contains_key(r)
-            .then(|| (k, r.into()))
+        if by_kind[k].contains_key(r) {
+            return Ok((k, r.into()));
+        }
+        // `harness:tool/<name>` also means the tool that answers to the name
+        // here, such as an export that takes over a builtin's name.
+        return r
+            .strip_prefix("harness:tool/")
+            .and_then(|n| {
+                by_kind[0].iter().find(|(id, c)| {
+                    id.starts_with("harness:tool/")
+                        && (c.short == n || c.aliases.iter().any(|a| a == n))
+                })
+            })
+            .map(|(id, _)| (0, id.clone()))
             .ok_or_else(|| unknown_ref(bid, KIND[k], r));
     }
     let hits: Vec<_> = by_kind

@@ -5,6 +5,8 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+mod tool_view_model;
+
 use crate::engine::support;
 use crate::fixtures::TestTurn as _;
 #[cfg(target_os = "linux")]
@@ -1596,192 +1598,6 @@ async fn spawner_deny_follows_a_native_tool_to_its_bundle_id() {
     assert!(!offered(root, "orch").await);
     let child = spawn(&engine, root, "worker", dir.path()).await;
     assert!(!offered(child, "worker").await);
-}
-
-/// What a spawner refuses its child follows the executable, not the id
-/// either of them names it by: a native bundle tool (`harness:tool/kshell`,
-/// `bundle:acme/kit/tool/kshell`), a plugin export (`net__jsfetch`, local
-/// id `jsfetch`) and a bundle-local MCP server with an advertised tool
-/// (`srv__lookup`). A child keeps through `allow` omissions every tool its
-/// spawner holds under any id, loses a denied or refused tool under every
-/// id, and compiles whatever it advertises.
-fn inherited_refusals_follow_the_executable() {
-    let dir = TestDir::new("inherited-refusal-table");
-    let bare = hya_backend::engine::BARE_AGENT_ID;
-    let children = ["kit-h", "kit-b", "full-c", bare];
-    let agent = |id: &str, allow: &[&str], deny: &[&str], adv: &[&str], named: bool| {
-        let mut a = prep_agent(id);
-        a.prompt = Some(id.into());
-        a.resource_view.allow = allow.iter().map(|r| (*r).into()).collect();
-        a.resource_view.deny = deny.iter().map(|r| (*r).into()).collect();
-        a.advertise = adv.iter().map(|n| (*n).into()).collect();
-        let spawns: &[&str] = if named { &children } else { &["*"] };
-        a.can_spawn = spawns.iter().map(|c| AgentName::new(*c)).collect();
-        a
-    };
-    let (hk, bk, srv) = (
-        "harness:tool/kshell",
-        "bundle:acme/kit/tool/kshell",
-        "bundle:acme/kit/mcp/srv",
-    );
-    let (hj, read) = ("harness:tool/net__jsfetch", "harness:tool/read");
-    // Spawner, its bundle, allow, deny, and which of [kshell, net__jsfetch,
-    // srv__lookup] it refuses a child it does not name and one it names.
-    type Row<'a> = (
-        &'a str,
-        &'a str,
-        &'a [&'a str],
-        &'a [&'a str],
-        [bool; 3],
-        [bool; 3],
-    );
-    let (t, f) = (true, false);
-    let spawners: [Row<'_>; 9] = [
-        ("ks-h", "kit", &[hk, srv], &[], [f, f, f], [f, f, f]),
-        ("ks-b", "kit", &[bk, srv], &[], [f, f, f], [f, f, f]),
-        // Tools outside the spawner's plane or private to the child's
-        // bundle were never the spawner's to refuse.
-        ("ks-omit", "kit", &[read], &[], [t, f, t], [f, f, f]),
-        ("ks-deny-h", "kit", &[], &[hk, srv], [t, f, t], [t, f, t]),
-        ("ks-deny-b", "kit", &[bk, read], &[bk], [t, f, t], [t, f, f]),
-        ("fs-sel", "full", &[hj, hk], &[], [f, f, f], [f, f, f]),
-        ("fs-omit", "full", &[read], &[], [t, t, f], [f, f, f]),
-        ("fs-deny", "full", &[], &[hj, hk], [t, t, f], [t, t, f]),
-        (
-            "fs-deny-local",
-            "full",
-            &[],
-            &["harness:tool/jsfetch"],
-            [f, t, f],
-            [f, t, f],
-        ),
-    ];
-    let mut agents: BTreeMap<&str, Vec<PreparedAgent>> = BTreeMap::from([
-        (
-            "kit",
-            vec![
-                agent("kit-h", &[hk, srv], &[], &["kshell", "srv__lookup"], f),
-                agent("kit-b", &[bk, srv], &[], &["kshell", "srv__lookup"], f),
-            ],
-        ),
-        (
-            "full",
-            vec![agent(
-                "full-c",
-                &[hj, hk],
-                &[],
-                &["net__jsfetch", "kshell"],
-                f,
-            )],
-        ),
-    ]);
-    for &(id, b, allow, deny, ..) in &spawners {
-        let list = agents.get_mut(b).unwrap();
-        list.push(agent(id, allow, deny, &[], f));
-        list.push(agent(&format!("{id}-named"), allow, deny, &[], t));
-    }
-    let resource = |kind: &str, local: &str| PreparedResource {
-        local_id: local.into(),
-        stable_id: format!("bundle:acme/kit/{kind}/{local}"),
-        source_path: format!("resources/{kind}/{local}.json"),
-        digest: "test-only".into(),
-        content: String::new(),
-        binary_base64: None,
-        aliases: Vec::new(),
-        overrides: None,
-    };
-    let mut bundle = |b: &str| {
-        let mut list = agents.remove(b).unwrap();
-        let mut bundle = make_bundle(&format!("acme/{b}"), list.remove(0), vec![]);
-        bundle.agents.extend(list);
-        bundle
-    };
-    let mut kit = bundle("kit");
-    (kit.tools, kit.mcp) = (
-        vec![resource("tool", "kshell")],
-        vec![resource("mcp", "srv")],
-    );
-    let mut full = bundle("full");
-    full.tool_plane = hya_backend::bundle::BundleToolPlane::Full;
-    let (local, official) = (
-        hya_backend::bundle::TrustTier::Local,
-        hya_backend::bundle::TrustTier::Official,
-    );
-    let prepared = [(kit, local), (full, official)].map(|(b, tier)| {
-        PreparedCatalog::from_verified_manifest_bundle(b, "test-only".into(), tier).unwrap()
-    });
-    let bundles = BundleCatalog::from_verified_catalogs(&[&prepared[0], &prepared[1]]).unwrap();
-    let catalog = Arc::new(AgentCatalog::new(Arc::new(bundles)).unwrap());
-    let runtime = local_runtime(support::stand_in_registry(), catalog);
-    let calls = Arc::new(AtomicUsize::new(0));
-    let export = |local: &str, name: &'static str, permission| {
-        let tool = Arc::new(CountingTool(name, calls.clone()));
-        RuntimeSourceExport::tool(local, name, vec![], tool, permission)
-    };
-    let native = ToolRegistry::default();
-    native
-        .register(Arc::new(CountingTool("kshell", calls.clone())))
-        .unwrap();
-    runtime
-        .refresh(|c| {
-            c.upsert_sources(vec![
-                RuntimeSource::new(
-                    RuntimeSourceId::bundle("acme/kit"),
-                    [8; 32],
-                    Arc::new(Native(native.snapshot())),
-                    vec![export(
-                        "mcp/srv/lookup",
-                        "kit__mcp__srv__lookup",
-                        ToolPermission::Mcp,
-                    )],
-                ),
-                RuntimeSource::new(
-                    RuntimeSourceId::plugin("net"),
-                    [7; 32],
-                    Arc::new(()),
-                    vec![export("jsfetch", "net__jsfetch", ToolPermission::Tool)],
-                ),
-            ])
-        })
-        .unwrap();
-    runtime.set_known_bundle_tools(BTreeSet::from(["jsfetch".into()]));
-    let binding = runtime.bind_turn(dir.path()).unwrap();
-    let names = ["kshell", "net__jsfetch", "srv__lookup"];
-    let offered = |id: &str, denied: Option<BTreeSet<String>>| {
-        let mut policy = binding.agent_resource_policy(id).unwrap();
-        if let Some(d) = denied {
-            policy = policy.with_inherited_denials(d);
-        }
-        let view = binding
-            .compile_agent_resources(&policy)
-            .unwrap_or_else(|e| panic!("{id} does not compile: {e}"));
-        names.map(|n| view.tool_schemas().iter().any(|s| s.name.as_str() == n))
-    };
-    // Each child lists the tools it can see, under its own id forms.
-    let lists = |c: &str| {
-        let kit = c.starts_with("kit");
-        [true, !kit, kit]
-    };
-    for c in children {
-        assert_eq!(offered(c, None), lists(c), "{c}");
-    }
-    for (id, held) in [
-        ("ks-h", [t, f, t]),
-        ("ks-b", [t, f, t]),
-        ("fs-sel", [t, t, f]),
-    ] {
-        assert_eq!(offered(id, None), held, "{id}");
-    }
-    for (id, _, _, _, unnamed, named) in spawners {
-        for (spawner, refused) in [(id.to_owned(), unnamed), (format!("{id}-named"), named)] {
-            let policy = binding.agent_resource_policy(&spawner).unwrap();
-            for c in children {
-                let denied = binding.withheld_tools(&policy, c).unwrap();
-                let want = [0, 1, 2].map(|i| lists(c)[i] && !refused[i]);
-                assert_eq!(offered(c, Some(denied)), want, "{spawner} -> {c}");
-            }
-        }
-    }
 }
 
 /// On the full plane `harness:skill/*` selects every skill only for an agent
@@ -5526,7 +5342,7 @@ async fn catalog_and_agents_suite_4() {
     agent_resource_view_optional_allow_and_inherited_denials().await;
     spawner_deny_outside_its_plane_reaches_a_full_plane_child().await;
     spawner_deny_follows_a_native_tool_to_its_bundle_id().await;
-    inherited_refusals_follow_the_executable();
+    tool_view_model::inherited_refusals_follow_the_executable();
     all_skills_wildcard_follows_the_skill_tool();
     fenced_turn_and_its_spawns_are_limited_by_the_sessions_agent().await;
     agent_effort_precedence_between_round_updates_and_corrupt_propagation().await;
