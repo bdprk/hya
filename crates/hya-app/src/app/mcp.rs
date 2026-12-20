@@ -10,7 +10,8 @@ use crate::{
         runtime_registry::SessionSourceLease,
     },
     plugin::mcp::{
-        McpClient, McpServerConfig, McpStatus, PreparedMcpServer, manager, valid_server_name,
+        McpClient, McpError, McpServerConfig, McpStatus, PreparedMcpServer, manager,
+        valid_server_name,
     },
     tool::ToolPermission,
 };
@@ -186,6 +187,25 @@ async fn connect_mcp_peer(peer: &pb::SessionMcpPeer) -> Result<McpClient, ApiErr
 fn mcp_startup_failed(name: &str, phase: &str, e: &dyn std::fmt::Display) -> ApiError {
     ApiError::unavailable(format!("MCP server `{name}` failed during {phase}: {e}"))
 }
+
+fn peer_startup_error(name: &str, e: &manager::McpStartupError) -> Result<(), ApiError> {
+    // JSON-RPC server error codes are implementation-defined. Check the message too.
+    if e.phase == "tools/list"
+        && let McpError::Rpc {
+            code: -32010,
+            message,
+        } = &e.error
+        && message.eq_ignore_ascii_case("Rate limit exceeded")
+    {
+        tracing::warn!(
+            server = name,
+            "MCP tools/list rate limited; skipping server"
+        );
+        return Ok(());
+    }
+    Err(mcp_startup_failed(name, e.phase, &e.error))
+}
+
 /// Keeping this value live owns the registered peer connections. Dropping
 /// it unregisters only this lease, even when the session is shared.
 #[must_use = "dropping the lease closes the session's MCP peers"]
@@ -224,9 +244,13 @@ pub async fn open_session(
             ));
         }
         let client = connect_mcp_peer(&peer).await?;
-        let prep = manager::prepare_peer(peer.name.clone(), client)
-            .await
-            .map_err(|e| mcp_startup_failed(&peer.name, e.phase, &e.error))?;
+        let prep = match manager::prepare_peer(peer.name.clone(), client).await {
+            Ok(prep) => prep,
+            Err(e) => {
+                peer_startup_error(&peer.name, &e)?;
+                continue;
+            }
+        };
         let exports = prep
             .tools_with_effects()
             .iter()
@@ -266,4 +290,31 @@ pub async fn open_session(
         _lease: sessions.engine.lease_session_mcp_sources(session, sources),
         _peers: peers,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limited_discovery_skips_only_the_affected_peer() {
+        let startup = |phase, code| manager::McpStartupError {
+            phase,
+            error: McpError::Rpc {
+                code,
+                message: "Rate limit exceeded".into(),
+            },
+        };
+        assert!(peer_startup_error("dida365", &startup("tools/list", -32010)).is_ok());
+        assert!(peer_startup_error("dida365", &startup("initialize", -32010)).is_err());
+        assert!(peer_startup_error("dida365", &startup("tools/list", -32601)).is_err());
+        let unrelated = manager::McpStartupError {
+            phase: "tools/list",
+            error: McpError::Rpc {
+                code: -32010,
+                message: "Permission denied".into(),
+            },
+        };
+        assert!(peer_startup_error("dida365", &unrelated).is_err());
+    }
 }
